@@ -120,7 +120,7 @@ def send_telegram(message: str) -> None:
         raise ValueError(f"El secreto TELEGRAM_TOKEN no contiene un token válido (longitud: {len(TELEGRAM_TOKEN)})")
     token_limpio = match.group(0)
     chat_limpio = str(CHAT_ID).strip()
-        url = "https://api." + "telegram.org" + "/bot" + token_limpio + "/sendMessage"
+    url = "https://api." + "telegram.org" + "/bot" + token_limpio + "/sendMessage"
 
     resp = requests.post(
         url,
