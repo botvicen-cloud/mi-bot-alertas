@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 import re
@@ -9,55 +10,24 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-# ==========================================
-# CONFIGURACIÓN GENERAL Y UNIVERSO DE ACTIVOS
-# ==========================================
-INDICES_Y_FUTUROS = ["SPY", "QQQ", "IWM", "SMH", "ES=F", "NQ=F", "RTY=F"]
+from universe import ACCIONES_UNIVERSO, INDICES_Y_FUTUROS
 
-ACCIONES_UNIVERSO = [
-    # Mega Caps y Tecnología
-    "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AVGO", "ORCL", "CRM",
-    "ADBE", "AMD", "QCOM", "TXN", "AMAT", "LRCX", "KLAC", "MU", "MRVL", "ARM",
-    "SMCI", "ANET", "PANW", "CRWD", "FTNT", "ZS", "NET", "DDOG", "SNOW", "MDB",
-    "PLTR", "APP", "TTD", "UBER", "ABNB", "DASH", "SHOP", "XYZ", "COIN", "HOOD",
-    "AFRM", "SOFI", "UPST", "NU", "MELI", "SE", "CPNG", "SPOT", "NFLX", "DIS",
-    "ROKU", "RBLX", "U", "TTWO", "EA", "DELL", "HPE", "NTAP", "VRT",
-    # Semiconductores y Hardware Alto Beta
-    "ASML", "TSM", "ON", "MPWR", "ENTG", "ALAB", "ASTS", "RKLB", "LUNR", "IONQ",
-    "RGTI", "QUBT", "SOUN", "AI", "PATH", "GTLB", "ESTC", "IOT", "S",
-    # Salud, Biotech y MedTech
-    "LLY", "NVO", "UNH", "ISRG", "VRTX", "REGN", "AMGN", "GILD", "MRNA", "BNTX",
-    "CRSP", "NTLA", "BEAM", "VKTX", "ALT", "HIMS", "TMDX", "RXRX", "GH",
-    "AXGN", "PODD", "DXCM", "ALGN", "INSP", "IRTC", "GMED", "CELH",
-    # Consumo, Retail y Marca
-    "COST", "WMT", "TGT", "HD", "LOW", "NKE", "LULU", "DECK", "ONON", "BIRK",
-    "CROX", "ELF", "ULTA", "CMG", "CAVA", "SHAK", "WING", "DRI", "RCL", "CCL",
-    "NCLH", "DAL", "UAL", "AAL", "BKNG", "EXPE", "MAR", "HLT", "CVNA", "CARG",
-    # Industria, Defensa, Energía y Materiales
-    "GE", "GEV", "CAT", "DE", "URI", "PWR", "ETN", "EMR", "PH", "TT",
-    "CARR", "GNRC", "AXON", "TDG", "HEI", "LMT", "NOC", "RTX", "GD", "KTOS",
-    "AVAV", "PL", "XOM", "CVX", "OXY", "DVN", "FANG", "EOG", "SLB", "HAL",
-    "VLO", "MPC", "PSX", "CCJ", "UEC", "NXE", "SMR", "OKLO", "VST", "CEG",
-    "NRG", "FSLR", "ENPH", "SEDG", "RUN", "FCX", "SCCO", "NEM", "GOLD", "AA",
-    # Financiero y Otros Líderes
-    "JPM", "BAC", "GS", "MS", "C", "WFC", "BLK", "BX", "KKR", "APO",
-    "ARES", "V", "MA", "AXP", "PYPL", "IBKR", "SCHW", "MSTR", "MARA", "RIOT",
-    "CLSK", "IREN", "CORZ", "WULF", "HUT", "GDYN", "EPAM", "GLOB", "DAVA", "KODK"
-]
-
+# ==========================================
+# PARÁMETROS DE FILTRO Y GESTIÓN DE RIESGO
+# ==========================================
 MIN_ADR_PCT = 3.2
 MIN_VOLUMEN = 1_000_000
 MIN_PRECIO = 10.0
 COOLDOWN_HORAS = 48
+RIESGO_USD_OPERACION = 100.0  # Dólares máximos a arriesgar si toca el Stop Loss
+
 STATE_FILE = "estado.json"
+HISTORY_FILE = "historial_alertas.csv"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 CHAT_ID = os.environ.get("CHAT_ID")
 
 
-# ==========================================
-# GESTIÓN DE MEMORIA ANTI-SPAM
-# ==========================================
 def load_state() -> dict:
     if os.path.exists(STATE_FILE):
         try:
@@ -81,9 +51,37 @@ def can_alert(state: dict, key: str) -> bool:
     return datetime.now(timezone.utc) - last_dt > timedelta(hours=COOLDOWN_HORAS)
 
 
-# ==========================================
-# CÁLCULO DE INDICADORES TÉCNICOS
-# ==========================================
+def append_history(sig: dict, rank: int) -> None:
+    file_exists = os.path.exists(HISTORY_FILE)
+    headers = [
+        "fecha_utc", "rank", "score", "ticker", "estrategia", "rs_en_maximos",
+        "precio_entrada", "stop_loss", "tp1_2r", "tp2_3r", "acciones_sugeridas",
+        "adr_pct", "atr", "ret_3m_pct", "rs_vs_spy_pct", "rsi_14"
+    ]
+    with open(HISTORY_FILE, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow(headers)
+        writer.writerow([
+            datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
+            rank,
+            sig["score"],
+            sig["ticker"],
+            sig["strategy"],
+            sig["rs_en_maximos"],
+            round(sig["price"], 2),
+            round(sig["stop"], 2),
+            round(sig["tp1"], 2),
+            round(sig["tp2"], 2),
+            sig["shares"],
+            round(sig["adr_pct"], 2),
+            round(sig["atr"], 2),
+            round(sig["ret_3m"], 2),
+            round(sig["rs_diff"], 2),
+            round(sig["rsi"], 1),
+        ])
+
+
 def compute_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     delta = close.diff()
     gain = delta.clip(lower=0)
@@ -122,15 +120,17 @@ def send_telegram(message: str) -> None:
     url = "https://api." + "telegram.org" + "/bot" + token_limpio + "/sendMessage"
     resp = requests.post(
         url,
-        data={"chat_id": chat_limpio, "text": message, "parse_mode": "HTML"},
+        data={
+            "chat_id": chat_limpio,
+            "text": message,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        },
         timeout=20,
     )
     resp.raise_for_status()
 
 
-# ==========================================
-# ANÁLISIS Y PUNTUACIÓN DE CALIDAD POR ACTIVO
-# ==========================================
 def evaluate_ticker(
     ticker: str,
     df: pd.DataFrame,
@@ -165,7 +165,6 @@ def evaluate_ticker(
         if price < MIN_PRECIO or avg_vol_20 < MIN_VOLUMEN or adr_pct < MIN_ADR_PCT:
             return []
 
-    # Medias móviles 8 - 21 - 39 y SMA 200
     ema8 = close.ewm(span=8, adjust=False).mean()
     ema21 = close.ewm(span=21, adjust=False).mean()
     ema39 = close.ewm(span=39, adjust=False).mean()
@@ -182,31 +181,24 @@ def evaluate_ticker(
     rsi = float(rsi_series.iloc[-1])
     rsi_min_3d = float(rsi_series.tail(3).min())
 
-    # Crecimiento previo (1 mes y 3 meses) + Fuerza Relativa
     ret_1m = (price / float(close.iloc[-21]) - 1.0) * 100.0
     ret_3m = (price / float(close.iloc[-63]) - 1.0) * 100.0
     rs_diff = ret_3m - spy_ret_3m
 
-    # Línea de Fuerza Relativa (Activo / SPY) frente a su máximo de 60 sesiones
     aligned = pd.concat([close, spy_close], axis=1, join="inner").dropna()
     if len(aligned) >= 60:
         rs_line = aligned.iloc[:, 0] / aligned.iloc[:, 1]
-        rs_curr = float(rs_line.iloc[-1])
-        rs_max_60 = float(rs_line.tail(60).max())
-        rs_pct_from_high = ((rs_curr / rs_max_60) - 1.0) * 100.0  # 0% = en máximos
+        rs_pct_from_high = ((float(rs_line.iloc[-1]) / float(rs_line.tail(60).max())) - 1.0) * 100.0
     else:
         rs_pct_from_high = -5.0
 
     rs_en_maximos = rs_pct_from_high >= -2.0
-
     candle_range = max(curr_high - curr_low, 1e-6)
     close_pos = (price - curr_low) / candle_range
 
     signals = []
 
-    # ---------------------------------------------------------
     # ESTRATEGIA 1: PULLBACK ORDENADO A CINTA EMA 8 - 21 - 39
-    # ---------------------------------------------------------
     tendencia_alcista = (e8 > e21 > e39) and (price > s200) and (s200 >= s200_prev)
     fuerza_relativa_ok = True if is_index else (rs_diff > 0)
     toca_cinta = (min(curr_low, prev_low) <= e8 * 1.005) and (price >= e39 * 0.995)
@@ -215,9 +207,8 @@ def evaluate_ticker(
     rechazo_alcista = (close_pos >= 0.55) and (price >= curr_open or price > prev_close)
 
     if tendencia_alcista and fuerza_relativa_ok and toca_cinta and no_sobreextendido and volumen_seco and rechazo_alcista:
-        # Cálculo de Score de Calidad (0 - 100)
         pts_crecimiento = min(max(ret_3m, 0.0) * 0.7 + max(ret_1m, 0.0) * 0.8, 35.0)
-        pts_rs_high = max(0.0, 30.0 + (rs_pct_from_high * 4.0))  # 30 pts si está en máximos de RS
+        pts_rs_high = max(0.0, 30.0 + (rs_pct_from_high * 4.0))
         vol_ratio = min(curr_vol, prev_vol) / max(avg_vol_20, 1.0)
         pts_volumen = max(0.0, min((1.1 - vol_ratio) * 35.0, 20.0))
         pts_adr = min(max(adr_pct - 2.5, 0.0) * 3.0, 15.0)
@@ -225,13 +216,13 @@ def evaluate_ticker(
 
         stop_loss = min(curr_low, prev_low, e39) - (0.3 * atr)
         risk = max(price - stop_loss, 0.5 * atr)
+        shares = max(1, int(RIESGO_USD_OPERACION // risk))
         signals.append({
             "strategy": "PULLBACK_EMA_8_21",
             "title": "📈 PULLBACK EN TENDENCIA (EMA 8/21/39)",
             "ticker": ticker,
             "score": quality_score,
             "rs_en_maximos": rs_en_maximos,
-            "rs_pct_from_high": rs_pct_from_high,
             "ret_3m": ret_3m,
             "price": price,
             "adr_pct": adr_pct,
@@ -244,11 +235,9 @@ def evaluate_ticker(
             "stop": stop_loss,
             "tp1": price + (2.0 * risk),
             "tp2": price + (3.0 * risk),
+            "shares": shares,
         })
-
-        # ---------------------------------------------------------
     # ESTRATEGIA 2: GIRO EN ZONA DE DEMANDA / SOBREVENTA EXTREMA
-    # ---------------------------------------------------------
     sobreventa_previa = rsi_min_3d < 34.0
     cerca_soporte = (min(curr_low, prev_low) <= float(low.tail(60).min()) * 1.02) or (abs(price - s200) <= 1.2 * atr)
     vela_giro = (price > curr_open) and (price > prev_high or price > e8) and (close_pos >= 0.60)
@@ -264,13 +253,13 @@ def evaluate_ticker(
 
         stop_loss = min(curr_low, prev_low) - (0.4 * atr)
         risk = max(price - stop_loss, 0.5 * atr)
+        shares = max(1, int(RIESGO_USD_OPERACION // risk))
         signals.append({
             "strategy": "GIRO_SOPORTE",
             "title": "🔄 GIRO EN SOPORTE / SOBREVENTA",
             "ticker": ticker,
             "score": quality_score,
             "rs_en_maximos": rs_en_maximos,
-            "rs_pct_from_high": rs_pct_from_high,
             "ret_3m": ret_3m,
             "price": price,
             "adr_pct": adr_pct,
@@ -283,14 +272,12 @@ def evaluate_ticker(
             "stop": stop_loss,
             "tp1": price + (2.0 * risk),
             "tp2": price + (3.0 * risk),
+            "shares": shares,
         })
 
     return signals
 
 
-# ==========================================
-# EJECUCIÓN PRINCIPAL CON RANKING DE CALIDAD
-# ==========================================
 def main() -> None:
     universo_total = list(dict.fromkeys(INDICES_Y_FUTUROS + ACCIONES_UNIVERSO))
     print(f"Iniciando escáner sobre {len(universo_total)} activos...")
@@ -352,6 +339,8 @@ def main() -> None:
     for rank, sig in enumerate(candidatas, start=1):
         try:
             badge_rs = " 🏆 <b>RS EN MÁXIMOS</b>" if sig["rs_en_maximos"] else ""
+            tv_ticker = sig["ticker"].replace("=F", "1!")
+            tv_url = f"https://tradingview.com{tv_ticker}"
             msg = (
                 f"#{rank}/{total_candidatas} | Calidad: <b>{sig['score']}/100</b>{badge_rs}\n"
                 f"{sig['title']}\n"
@@ -362,9 +351,12 @@ def main() -> None:
                 f"--------------------\n"
                 f"🛑 Stop Loss: <b>${sig['stop']:.2f}</b>\n"
                 f"🎯 Objetivo 1 (2R): <b>${sig['tp1']:.2f}</b>\n"
-                f"🚀 Objetivo 2 (3R): <b>${sig['tp2']:.2f}</b>"
+                f"🚀 Objetivo 2 (3R): <b>${sig['tp2']:.2f}</b>\n"
+                f"⚖️ Tamaño sugerido (riesgo ${RIESGO_USD_OPERACION:.0f}): <b>{sig['shares']} acc/ctr</b>\n"
+                f"📊 <a href=\"{tv_url}\">Abrir gráfico en TradingView</a>"
             )
             send_telegram(msg)
+            append_history(sig, rank)
             state[sig["state_key"]] = datetime.now(timezone.utc).isoformat()
             alertas_enviadas += 1
             print(f"[ALERTA #{rank} ENVIADA] {sig['state_key']} (Score: {sig['score']}/100)")
