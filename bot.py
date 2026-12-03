@@ -113,7 +113,12 @@ def compute_adr_pct(df: pd.DataFrame, period: int = 20) -> float:
 def send_telegram(message: str) -> None:
     if not TELEGRAM_TOKEN or not CHAT_ID:
         raise RuntimeError("Faltan TELEGRAM_TOKEN o CHAT_ID")
-    token_limpio = TELEGRAM_TOKEN.strip().removeprefix("bot")
+    token_limpio = TELEGRAM_TOKEN.strip()
+    if "/bot" in token_limpio:
+        token_limpio = token_limpio.split("/bot", 1)[1]
+    if "/" in token_limpio:
+        token_limpio = token_limpio.split("/", 1)[0]
+    token_limpio = token_limpio.removeprefix("bot")
     chat_limpio = str(CHAT_ID).strip()
     url = f"https://telegram.org{token_limpio}/sendMessage"
     resp = requests.post(
@@ -122,6 +127,7 @@ def send_telegram(message: str) -> None:
         timeout=20,
     )
     resp.raise_for_status()
+
 
 
 
