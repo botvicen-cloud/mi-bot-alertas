@@ -1,6 +1,8 @@
 import json
 import os
+import re
 import sys
+
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -113,12 +115,10 @@ def compute_adr_pct(df: pd.DataFrame, period: int = 20) -> float:
 def send_telegram(message: str) -> None:
     if not TELEGRAM_TOKEN or not CHAT_ID:
         raise RuntimeError("Faltan TELEGRAM_TOKEN o CHAT_ID")
-    token_limpio = TELEGRAM_TOKEN.strip()
-    if "/bot" in token_limpio:
-        token_limpio = token_limpio.split("/bot", 1)[1]
-    if "/" in token_limpio:
-        token_limpio = token_limpio.split("/", 1)[0]
-    token_limpio = token_limpio.removeprefix("bot")
+    match = re.search(r"\d{8,12}:[A-Za-z0-9_-]{30,50}", TELEGRAM_TOKEN)
+    if not match:
+        raise ValueError(f"El secreto TELEGRAM_TOKEN no contiene un token válido (longitud: {len(TELEGRAM_TOKEN)})")
+    token_limpio = match.group(0)
     chat_limpio = str(CHAT_ID).strip()
     url = f"https://telegram.org{token_limpio}/sendMessage"
     resp = requests.post(
@@ -127,6 +127,7 @@ def send_telegram(message: str) -> None:
         timeout=20,
     )
     resp.raise_for_status()
+
 
 
 
