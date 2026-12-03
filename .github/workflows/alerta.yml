@@ -31,9 +31,10 @@ jobs:
           CHAT_ID: ${{ secrets.CHAT_ID }}
         run: python bot.py
 
-      - name: Guardar memoria de alertas (estado.json)
+      - name: Guardar memoria e historial de alertas
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add estado.json || true
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Actualizar estado de alertas" && git push)
+          git add estado.json historial_alertas.csv || true
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Actualizar estado e historial de alertas" && git push)
+
