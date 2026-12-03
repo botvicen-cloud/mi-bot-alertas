@@ -1,45 +1,89 @@
+import json
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
 import requests
 import yfinance as yf
 
-TICKERS = ["SPY", "QQQ", "AAPL", "NVDA", "MSFT", "AMZN", "META"]
-SMA_PERIOD = 200
-RSI_PERIOD = 14
-RSI_THRESHOLD = 35
+# ==========================================
+# CONFIGURACIÓN GENERAL Y UNIVERSO DE ACTIVOS
+# ==========================================
+INDICES_Y_FUTUROS = ["SPY", "QQQ", "IWM", "SMH", "ES=F", "NQ=F", "RTY=F"]
+
+ACCIONES_UNIVERSO = [
+    # Mega Caps y Tecnología
+    "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AVGO", "ORCL", "CRM",
+    "ADBE", "AMD", "QCOM", "TXN", "AMAT", "LRCX", "KLAC", "MU", "MRVL", "ARM",
+    "SMCI", "ANET", "PANW", "CRWD", "FTNT", "ZS", "NET", "DDOG", "SNOW", "MDB",
+    "PLTR", "APP", "TTD", "UBER", "ABNB", "DASH", "SHOP", "SQ", "COIN", "HOOD",
+    "AFRM", "SOFI", "UPST", "NU", "MELI", "SE", "CPNG", "SPOT", "NFLX", "DIS",
+    "ROKU", "RBLX", "U", "TTWO", "EA", "DELL", "HPE", "NTAP", "PSTG", "VRT",
+    # Semiconductores y Hardware Alto Beta
+    "ASML", "TSM", "ON", "MPWR", "ENTG", "ALAB", "ASTS", "RKLB", "LUNR", "IONQ",
+    "RGTI", "QUBT", "SOUN", "AI", "PATH", "GTLB", "CFLT", "ESTC", "IOT", "S",
+    # Salud, Biotech y MedTech
+    "LLY", "NVO", "UNH", "ISRG", "VRTX", "REGN", "AMGN", "GILD", "MRNA", "BNTX",
+    "CRSP", "NTLA", "BEAM", "VKTX", "ALT", "HIMS", "TMDX", "RXRX", "EXAS", "GH",
+    "AXGN", "PODD", "DXCM", "ALGN", "SWAV", "INSP", "IRTC", "MASI", "GMED", "CELH",
+    # Consumo, Retail y Marca
+    "COST", "WMT", "TGT", "HD", "LOW", "NKE", "LULU", "DECK", "ONON", "BIRK",
+    "CROX", "ELF", "ULTA", "CMG", "CAVA", "SHAK", "WING", "DRI", "RCL", "CCL",
+    "NCLH", "DAL", "UAL", "AAL", "BKNG", "EXPE", "MAR", "HLT", "CVNA", "CARG",
+    # Industria, Defensa, Energía y Materiales
+    "GE", "GEV", "CAT", "DE", "URI", "PWR", "ETN", "EMR", "PH", "TT",
+    "CARR", "GNRC", "AXON", "TDG", "HEI", "LMT", "NOC", "RTX", "GD", "KTOS",
+    "AVAV", "PL", "XOM", "CVX", "OXY", "DVN", "FANG", "EOG", "SLB", "HAL",
+    "VLO", "MPC", "PSX", "CCJ", "UEC", "NXE", "SMR", "OKLO", "VST", "CEG",
+    "NRG", "FSLR", "ENPH", "SEDG", "RUN", "FCX", "SCCO", "NEM", "GOLD", "AA",
+    # Financiero y Otros Líderes
+    "JPM", "BAC", "GS", "MS", "C", "WFC", "BLK", "BX", "KKR", "APO",
+    "ARES", "V", "MA", "AXP", "PYPL", "IBKR", "SCHW", "MSTR", "MARA", "RIOT",
+    "CLSK", "IREN", "CORZ", "WULF", "HUT", "GDYN", "EPAM", "GLOB", "DAVA", "KODK"
+]
+
+MIN_ADR_PCT = 3.2          # Filtro mínimo de ADR% (20 sesiones) para acciones
+MIN_VOLUMEN = 1_000_000    # Liquidez mínima diaria
+MIN_PRECIO = 10.0          # Evitar penny stocks
+COOLDOWN_HORAS = 48        # Horas antes de volver a alertar el mismo activo/estrategia
+STATE_FILE = "estado.json"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 CHAT_ID = os.environ.get("CHAT_ID")
 
 
-def download(ticker: str, period: str, interval: str) -> pd.DataFrame:
-    """Descarga datos y aplana el MultiIndex de columnas de yfinance."""
-    df = yf.download(
-        ticker,
-        period=period,
-        interval=interval,
-        auto_adjust=True,
-        progress=False,
-        threads=False,
-    )
-    if df is None or df.empty:
-        raise ValueError(f"Sin datos ({interval}) para {ticker}")
-
-    if isinstance(df.columns, pd.MultiIndex):
-        if ticker in df.columns.get_level_values(-1):
-            df = df.xs(ticker, axis=1, level=-1)
-        else:
-            df.columns = df.columns.get_level_values(0)
-
-    df = df.loc[:, ~df.columns.duplicated()]
-    return df.dropna(subset=["Close"])
+# ==========================================
+# GESTIÓN DE MEMORIA ANTI-SPAM
+# ==========================================
+def load_state() -> dict:
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
 
 
-def compute_rsi(close: pd.Series, period: int = RSI_PERIOD) -> pd.Series:
-    """RSI de Wilder."""
+def save_state(state: dict) -> None:
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+
+
+def can_alert(state: dict, key: str) -> bool:
+    last_ts = state.get(key)
+    if not last_ts:
+        return True
+    last_dt = datetime.fromisoformat(last_ts)
+    return datetime.now(timezone.utc) - last_dt > timedelta(hours=COOLDOWN_HORAS)
+
+
+# ==========================================
+# CÁLCULO DE INDICADORES TÉCNICOS
+# ==========================================
+def compute_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     delta = close.diff()
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
@@ -50,18 +94,26 @@ def compute_rsi(close: pd.Series, period: int = RSI_PERIOD) -> pd.Series:
     return rsi.fillna(100.0).where(avg_loss.notna())
 
 
-def resample_4h(df_1h: pd.DataFrame) -> pd.DataFrame:
-    """Reagrupa velas de 1h a 4h."""
-    ohlc = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
-    ohlc = {k: v for k, v in ohlc.items() if k in df_1h.columns}
-    out = df_1h.resample("4h").agg(ohlc)
-    return out.dropna(subset=["Close"])
+def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    high = df["High"]
+    low = df["Low"]
+    close_prev = df["Close"].shift(1)
+    tr = pd.concat(
+        [high - low, (high - close_prev).abs(), (low - close_prev).abs()],
+        axis=1,
+    ).max(axis=1)
+    return tr.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+
+
+def compute_adr_pct(df: pd.DataFrame, period: int = 20) -> float:
+    daily_range_pct = ((df["High"] - df["Low"]) / df["Low"]) * 100.0
+    return float(daily_range_pct.tail(period).mean())
 
 
 def send_telegram(message: str) -> None:
     if not TELEGRAM_TOKEN or not CHAT_ID:
-        raise RuntimeError("Faltan TELEGRAM_TOKEN o CHAT_ID en las variables de entorno")
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        raise RuntimeError("Faltan TELEGRAM_TOKEN o CHAT_ID")
+    url = f"https://telegram.org{TELEGRAM_TOKEN}/sendMessage"
     resp = requests.post(
         url,
         data={"chat_id": CHAT_ID, "text": message, "parse_mode": "HTML"},
@@ -70,70 +122,190 @@ def send_telegram(message: str) -> None:
     resp.raise_for_status()
 
 
-def analyze(ticker: str) -> dict:
-    daily = download(ticker, period="1y", interval="1d")
-    if len(daily) < SMA_PERIOD:
-        raise ValueError(f"Solo {len(daily)} sesiones diarias; se necesitan {SMA_PERIOD}")
-    close_d = daily["Close"].astype(float)
-    price = float(close_d.iloc[-1])
-    sma200 = float(close_d.rolling(SMA_PERIOD).mean().iloc[-1])
+# ==========================================
+# ANÁLISIS POR ACTIVO
+# ==========================================
+def evaluate_ticker(ticker: str, df: pd.DataFrame, spy_ret_3m: float, is_index: bool) -> list[dict]:
+    df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
+    if len(df) < 205:
+        return []
 
-    hourly = download(ticker, period="1mo", interval="1h")
-    h4 = resample_4h(hourly)
-    if len(h4) < RSI_PERIOD + 1:
-        raise ValueError(f"Solo {len(h4)} velas de 4h; insuficientes para RSI")
-    rsi = float(compute_rsi(h4["Close"].astype(float)).iloc[-1])
-    if np.isnan(rsi):
-        raise ValueError("RSI no calculable")
+    close = df["Close"]
+    high = df["High"]
+    low = df["Low"]
+    open_ = df["Open"]
+    vol = df["Volume"]
 
-    above_sma = price > sma200
-    oversold = rsi < RSI_THRESHOLD
-    return {
-        "ticker": ticker,
-        "price": price,
-        "sma200": sma200,
-        "rsi": rsi,
-        "above_sma": above_sma,
-        "oversold": oversold,
-        "signal": above_sma and oversold,
-    }
+    price = float(close.iloc[-1])
+    prev_close = float(close.iloc[-2])
+    prev_high = float(high.iloc[-2])
+    curr_low = float(low.iloc[-1])
+    prev_low = float(low.iloc[-2])
+    curr_high = float(high.iloc[-1])
+    curr_open = float(open_.iloc[-1])
+
+    avg_vol_20 = float(vol.tail(20).mean())
+    curr_vol = float(vol.iloc[-1])
+    prev_vol = float(vol.iloc[-2])
+    adr_pct = compute_adr_pct(df, 20)
+
+    # Filtro base de calidad y volatilidad (solo para acciones)
+    if not is_index:
+        if price < MIN_PRECIO or avg_vol_20 < MIN_VOLUMEN or adr_pct < MIN_ADR_PCT:
+            return []
+
+    # Medias móviles (8 - 21 - 39 y SMA 200)
+    ema8 = close.ewm(span=8, adjust=False).mean()
+    ema21 = close.ewm(span=21, adjust=False).mean()
+    ema39 = close.ewm(span=39, adjust=False).mean()
+    sma200 = close.rolling(200).mean()
+
+    e8 = float(ema8.iloc[-1])
+    e21 = float(ema21.iloc[-1])
+    e39 = float(ema39.iloc[-1])
+    s200 = float(sma200.iloc[-1])
+    s200_prev = float(sma200.iloc[-10])
+
+    atr_series = compute_atr(df, 14)
+    atr = float(atr_series.iloc[-1])
+    rsi_series = compute_rsi(close, 14)
+    rsi = float(rsi_series.iloc[-1])
+    rsi_min_3d = float(rsi_series.tail(3).min())
+
+    # Fuerza relativa 3 meses (63 sesiones) vs SPY
+    ret_3m = (price / float(close.iloc[-63]) - 1.0) * 100.0
+    rs_diff = ret_3m - spy_ret_3m
+
+    # Posición de cierre dentro de la vela (0 = mínimo, 1 = máximo)
+    candle_range = max(curr_high - curr_low, 1e-6)
+    close_pos = (price - curr_low) / candle_range
+
+    signals = []
+
+    # ---------------------------------------------------------
+    # ESTRATEGIA 1: PULLBACK ORDENADO A CINTA EMA 8 - 21 - 39
+    # ---------------------------------------------------------
+    tendencia_alcista = (e8 > e21 > e39) and (price > s200) and (s200 >= s200_prev)
+    fuerza_relativa_ok = True if is_index else (rs_diff > 0)
+    toca_cinta = (min(curr_low, prev_low) <= e8 * 1.005) and (price >= e39 * 0.995)
+    no_sobreextendido = ((price - e21) / max(atr, 1e-6)) <= 2.2
+    volumen_seco = (curr_vol < avg_vol_20 * 1.15) or (prev_vol < avg_vol_20 * 0.85)
+    rechazo_alcista = (close_pos >= 0.55) and (price >= curr_open or price > prev_close)
+
+    if tendencia_alcista and fuerza_relativa_ok and toca_cinta and no_sobreextendido and volumen_seco and rechazo_alcista:
+        stop_loss = min(curr_low, prev_low, e39) - (0.3 * atr)
+        risk = max(price - stop_loss, 0.5 * atr)
+        signals.append({
+            "strategy": "PULLBACK_EMA_8_21",
+            "title": "📈 PULLBACK EN TENDENCIA (EMA 8/21/39)",
+            "ticker": ticker,
+            "price": price,
+            "adr_pct": adr_pct,
+            "atr": atr,
+            "rsi": rsi,
+            "rs_diff": rs_diff,
+            "e8": e8,
+            "e21": e21,
+            "e39": e39,
+            "stop": stop_loss,
+            "tp1": price + (2.0 * risk),
+            "tp2": price + (3.0 * risk),
+        })
+
+    # ---------------------------------------------------------
+    # ESTRATEGIA 2: GIRO EN ZONA DE DEMANDA / SOBREVENTA EXTREMA
+    # ---------------------------------------------------------
+    sobreventa_previa = rsi_min_3d < 34.0
+    cerca_soporte = (min(curr_low, prev_low) <= float(low.tail(60).min()) * 1.02) or (abs(price - s200) <= 1.2 * atr)
+    vela_giro = (price > curr_open) and (price > prev_high or price > e8) and (close_pos >= 0.60)
+    volumen_giro = curr_vol > prev_vol
+
+    if sobreventa_previa and cerca_soporte and vela_giro and volumen_giro:
+        stop_loss = min(curr_low, prev_low) - (0.4 * atr)
+        risk = max(price - stop_loss, 0.5 * atr)
+        signals.append({
+            "strategy": "GIRO_SOPORTE",
+            "title": "🔄 GIRO EN SOPORTE / SOBREVENTA",
+            "ticker": ticker,
+            "price": price,
+            "adr_pct": adr_pct,
+            "atr": atr,
+            "rsi": rsi,
+            "rs_diff": rs_diff,
+            "e8": e8,
+            "e21": e21,
+            "e39": e39,
+            "stop": stop_loss,
+            "tp1": price + (2.0 * risk),
+            "tp2": price + (3.0 * risk),
+        })
+
+    return signals
 
 
+# ==========================================
+# EJECUCIÓN PRINCIPAL POR LOTES
+# ==========================================
 def main() -> None:
-    print(f"{'Ticker':<7}{'Precio':>10}{'SMA200':>10}{'RSI 4h':>8}  Estado")
-    print("-" * 50)
-    errors = 0
+    universo_total = list(dict.fromkeys(INDICES_Y_FUTUROS + ACCIONES_UNIVERSO))
+    print(f"Iniciando escáner sobre {len(universo_total)} activos...")
 
-    for ticker in TICKERS:
-        try:
-            r = analyze(ticker)
-            status = "SEÑAL" if r["signal"] else "-"
-            print(
-                f"{r['ticker']:<7}{r['price']:>10.2f}{r['sma200']:>10.2f}"
-                f"{r['rsi']:>8.1f}  {status}"
-            )
-            if r["signal"]:
-                msg = (
-                    f"🚨 <b>Alerta {r['ticker']}</b>\n"
-                    f"Precio: <b>${r['price']:.2f}</b>\n"
-                    f"SMA 200: ${r['sma200']:.2f}\n"
-                    f"RSI (4h): {r['rsi']:.1f}\n"
-                    f"Tendencia alcista (sobre SMA 200) con RSI sobrevendido."
-                )
-                try:
-                    send_telegram(msg)
-                    print(f"  -> Alerta enviada para {ticker}")
-                except Exception as e:
-                    errors += 1
-                    print(f"  -> Error enviando alerta de {ticker}: {e}")
-        except Exception as e:
-            errors += 1
-            print(f"{ticker:<7} ERROR: {e}")
-
-    print("-" * 50)
-    print(f"Análisis finalizado. Errores: {errors}")
-    sys.exit(0)
-
-
-if __name__ == "__main__":
-    main()
+    # Descarga masiva rápida en bloque
+    raw = yf.download(
+        universo_total,
+        period="1y",
+        interval="1d",
+        group_by="ticker",
+auto_adjust=True,
+progress=False,
+threads=True,
+)
+if raw is None or raw.empty:
+print("Error: No se pudieron descargar datos de mercado.")
+sys.exit(1)
+# Rendimiento de referencia del SPY a 3 meses
+try:
+spy_df = raw["SPY"].dropna(subset=["Close"])
+spy_ret_3m = (float(spy_df["Close"].iloc[-1]) / float(spy_df["Close"].iloc[-63]) - 1.0) * 100.0
+except Exception:
+spy_ret_3m = 0.0
+state = load_state()
+alertas_enviadas = 0
+activos_filtrados_adr = 0
+for ticker in universo_total:
+try:
+if ticker not in raw.columns.get_level_values(0):
+continue
+df_t = raw[ticker].copy()
+is_index = ticker in INDICES_Y_FUTUROS
+# Contar cuántas acciones pasan el filtro ADR >= 3.2%
+if not is_index and len(df_t.dropna()) >= 25:
+if compute_adr_pct(df_t.dropna(), 20) >= MIN_ADR_PCT and float(df_t["Volume"].tail(20).mean()) >= MIN_VOLUMEN:
+activos_filtrados_adr += 1
+signals = evaluate_ticker(ticker, df_t, spy_ret_3m, is_index)
+for sig in signals:
+state_key = f"{sig['ticker']}_{sig['strategy']}"
+if not can_alert(state, state_key):
+print(f"[OMITIDA POR COOLDOWN] {state_key}")
+continue
+msg = (
+f"{sig['title']}\n"
+f"Activo: {sig['ticker']} | Precio: ${sig['price']:.2f}\n"
+f"ADR (20d): {sig['adr_pct']:.2f}% | ATR: ${sig['atr']:.2f}\n"
+f"RS vs SPY (3m): {sig['rs_diff']:+.1f}% | RSI(14): {sig['rsi']:.1f}\n"
+f"EMAs (8/21/39): {sig['e8']:.2f} / {sig['e21']:.2f} / {sig['e39']:.2f}\n"
+f"--------------------\n"
+f"🛑 Stop Loss: ${sig['stop']:.2f}\n"
+f"🎯 Objetivo 1 (2R): ${sig['tp1']:.2f}\n"
+f"🚀 Objetivo 2 (3R): ${sig['tp2']:.2f}"
+)
+send_telegram(msg)
+state[state_key] = datetime.now(timezone.utc).isoformat()
+alertas_enviadas += 1
+print(f"[ALERTA ENVIADA] {state_key} a ${sig['price']:.2f}")
+except Exception as e:
+print(f"Error analizando {ticker}: {e}")
+save_state(state)
+print(f"Escaneo finalizado. Acciones con ADR >= {MIN_ADR_PCT}%: {activos_filtrados_adr}. Alertas enviadas: {alertas_enviadas}")
+if name == "main":
+main()
