@@ -18,16 +18,16 @@ ACCIONES_UNIVERSO = [
     "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AVGO", "ORCL", "CRM",
     "ADBE", "AMD", "QCOM", "TXN", "AMAT", "LRCX", "KLAC", "MU", "MRVL", "ARM",
     "SMCI", "ANET", "PANW", "CRWD", "FTNT", "ZS", "NET", "DDOG", "SNOW", "MDB",
-    "PLTR", "APP", "TTD", "UBER", "ABNB", "DASH", "SHOP", "SQ", "COIN", "HOOD",
+    "PLTR", "APP", "TTD", "UBER", "ABNB", "DASH", "SHOP", "COIN", "HOOD",
     "AFRM", "SOFI", "UPST", "NU", "MELI", "SE", "CPNG", "SPOT", "NFLX", "DIS",
-    "ROKU", "RBLX", "U", "TTWO", "EA", "DELL", "HPE", "NTAP", "PSTG", "VRT",
+    "ROKU", "RBLX", "U", "TTWO", "EA", "DELL", "HPE", "NTAP", "VRT",
     # Semiconductores y Hardware Alto Beta
     "ASML", "TSM", "ON", "MPWR", "ENTG", "ALAB", "ASTS", "RKLB", "LUNR", "IONQ",
-    "RGTI", "QUBT", "SOUN", "AI", "PATH", "GTLB", "CFLT", "ESTC", "IOT", "S",
+    "RGTI", "QUBT", "SOUN", "AI", "PATH", "GTLB", "ESTC", "IOT", "S",
     # Salud, Biotech y MedTech
     "LLY", "NVO", "UNH", "ISRG", "VRTX", "REGN", "AMGN", "GILD", "MRNA", "BNTX",
-    "CRSP", "NTLA", "BEAM", "VKTX", "ALT", "HIMS", "TMDX", "RXRX", "EXAS", "GH",
-    "AXGN", "PODD", "DXCM", "ALGN", "SWAV", "INSP", "IRTC", "MASI", "GMED", "CELH",
+    "CRSP", "NTLA", "BEAM", "VKTX", "ALT", "HIMS", "TMDX", "RXRX", "GH",
+    "AXGN", "PODD", "DXCM", "ALGN", "INSP", "IRTC", "GMED", "CELH",
     # Consumo, Retail y Marca
     "COST", "WMT", "TGT", "HD", "LOW", "NKE", "LULU", "DECK", "ONON", "BIRK",
     "CROX", "ELF", "ULTA", "CMG", "CAVA", "SHAK", "WING", "DRI", "RCL", "CCL",
@@ -113,13 +113,16 @@ def compute_adr_pct(df: pd.DataFrame, period: int = 20) -> float:
 def send_telegram(message: str) -> None:
     if not TELEGRAM_TOKEN or not CHAT_ID:
         raise RuntimeError("Faltan TELEGRAM_TOKEN o CHAT_ID")
-    url = f"https://telegram.org{TELEGRAM_TOKEN}/sendMessage"
+    token_limpio = TELEGRAM_TOKEN.strip().removeprefix("bot")
+    chat_limpio = str(CHAT_ID).strip()
+    url = f"https://telegram.org{token_limpio}/sendMessage"
     resp = requests.post(
         url,
-        data={"chat_id": CHAT_ID, "text": message, "parse_mode": "HTML"},
+        data={"chat_id": chat_limpio, "text": message, "parse_mode": "HTML"},
         timeout=20,
     )
     resp.raise_for_status()
+
 
 
 # ==========================================
