@@ -261,8 +261,8 @@ progress=False,
 threads=True,
 )
 if raw is None or raw.empty:
-print("Error: No se pudieron descargar datos de mercado.")
-sys.exit(1)
+    print("Error: No se pudieron descargar datos de mercado.")
+    sys.exit(1)
 # Rendimiento de referencia del SPY a 3 meses
 try:
 spy_df = raw["SPY"].dropna(subset=["Close"])
