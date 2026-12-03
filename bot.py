@@ -242,7 +242,6 @@ def evaluate_ticker(ticker: str, df: pd.DataFrame, spy_ret_3m: float, is_index: 
 
     return signals
 
-
 # ==========================================
 # EJECUCIÓN PRINCIPAL POR LOTES
 # ==========================================
@@ -250,62 +249,71 @@ def main() -> None:
     universo_total = list(dict.fromkeys(INDICES_Y_FUTUROS + ACCIONES_UNIVERSO))
     print(f"Iniciando escáner sobre {len(universo_total)} activos...")
 
-    # Descarga masiva rápida en bloque
     raw = yf.download(
         universo_total,
         period="1y",
         interval="1d",
         group_by="ticker",
-auto_adjust=True,
-progress=False,
-threads=True,
-)
-if raw is None or raw.empty:
-    print("Error: No se pudieron descargar datos de mercado.")
-    sys.exit(1)
-# Rendimiento de referencia del SPY a 3 meses
-try:
-spy_df = raw["SPY"].dropna(subset=["Close"])
-spy_ret_3m = (float(spy_df["Close"].iloc[-1]) / float(spy_df["Close"].iloc[-63]) - 1.0) * 100.0
-except Exception:
-spy_ret_3m = 0.0
-state = load_state()
-alertas_enviadas = 0
-activos_filtrados_adr = 0
-for ticker in universo_total:
-try:
-if ticker not in raw.columns.get_level_values(0):
-continue
-df_t = raw[ticker].copy()
-is_index = ticker in INDICES_Y_FUTUROS
-# Contar cuántas acciones pasan el filtro ADR >= 3.2%
-if not is_index and len(df_t.dropna()) >= 25:
-if compute_adr_pct(df_t.dropna(), 20) >= MIN_ADR_PCT and float(df_t["Volume"].tail(20).mean()) >= MIN_VOLUMEN:
-activos_filtrados_adr += 1
-signals = evaluate_ticker(ticker, df_t, spy_ret_3m, is_index)
-for sig in signals:
-state_key = f"{sig['ticker']}_{sig['strategy']}"
-if not can_alert(state, state_key):
-print(f"[OMITIDA POR COOLDOWN] {state_key}")
-continue
-msg = (
-f"{sig['title']}\n"
-f"Activo: {sig['ticker']} | Precio: ${sig['price']:.2f}\n"
-f"ADR (20d): {sig['adr_pct']:.2f}% | ATR: ${sig['atr']:.2f}\n"
-f"RS vs SPY (3m): {sig['rs_diff']:+.1f}% | RSI(14): {sig['rsi']:.1f}\n"
-f"EMAs (8/21/39): {sig['e8']:.2f} / {sig['e21']:.2f} / {sig['e39']:.2f}\n"
-f"--------------------\n"
-f"🛑 Stop Loss: ${sig['stop']:.2f}\n"
-f"🎯 Objetivo 1 (2R): ${sig['tp1']:.2f}\n"
-f"🚀 Objetivo 2 (3R): ${sig['tp2']:.2f}"
-)
-send_telegram(msg)
-state[state_key] = datetime.now(timezone.utc).isoformat()
-alertas_enviadas += 1
-print(f"[ALERTA ENVIADA] {state_key} a ${sig['price']:.2f}")
-except Exception as e:
-print(f"Error analizando {ticker}: {e}")
-save_state(state)
-print(f"Escaneo finalizado. Acciones con ADR >= {MIN_ADR_PCT}%: {activos_filtrados_adr}. Alertas enviadas: {alertas_enviadas}")
-if name == "main":
-main()
+        auto_adjust=True,
+        progress=False,
+        threads=True,
+    )
+
+    if raw is None or raw.empty:
+        print("Error: No se pudieron descargar datos de mercado.")
+        sys.exit(1)
+
+    try:
+        spy_df = raw["SPY"].dropna(subset=["Close"])
+        spy_ret_3m = (float(spy_df["Close"].iloc[-1]) / float(spy_df["Close"].iloc[-63]) - 1.0) * 100.0
+    except Exception:
+        spy_ret_3m = 0.0
+
+    state = load_state()
+    alertas_enviadas = 0
+    activos_filtrados_adr = 0
+
+    for ticker in universo_total:
+        try:
+            if ticker not in raw.columns.get_level_values(0):
+                continue
+            df_t = raw[ticker].copy()
+            is_index = ticker in INDICES_Y_FUTUROS
+
+            if not is_index and len(df_t.dropna()) >= 25:
+                if compute_adr_pct(df_t.dropna(), 20) >= MIN_ADR_PCT and float(df_t["Volume"].tail(20).mean()) >= MIN_VOLUMEN:
+                    activos_filtrados_adr += 1
+
+            signals = evaluate_ticker(ticker, df_t, spy_ret_3m, is_index)
+            for sig in signals:
+                state_key = f"{sig['ticker']}_{sig['strategy']}"
+                if not can_alert(state, state_key):
+                    print(f"[OMITIDA POR COOLDOWN] {state_key}")
+                    continue
+
+                msg = (
+                    f"{sig['title']}\n"
+                    f"Activo: <b>{sig['ticker']}</b> | Precio: <b>${sig['price']:.2f}</b>\n"
+                    f"ADR (20d): <b>{sig['adr_pct']:.2f}%</b> | ATR: ${sig['atr']:.2f}\n"
+                    f"RS vs SPY (3m): {sig['rs_diff']:+.1f}% | RSI(14): {sig['rsi']:.1f}\n"
+                    f"EMAs (8/21/39): {sig['e8']:.2f} / {sig['e21']:.2f} / {sig['e39']:.2f}\n"
+                    f"--------------------\n"
+                    f"🛑 Stop Loss: <b>${sig['stop']:.2f}</b>\n"
+                    f"🎯 Objetivo 1 (2R): <b>${sig['tp1']:.2f}</b>\n"
+                    f"🚀 Objetivo 2 (3R): <b>${sig['tp2']:.2f}</b>"
+                )
+                send_telegram(msg)
+                state[state_key] = datetime.now(timezone.utc).isoformat()
+                alertas_enviadas += 1
+                print(f"[ALERTA ENVIADA] {state_key} a ${sig['price']:.2f}")
+
+        except Exception as e:
+            print(f"Error analizando {ticker}: {e}")
+
+    save_state(state)
+    print(f"Escaneo finalizado. Acciones con ADR >= {MIN_ADR_PCT}%: {activos_filtrados_adr}. Alertas enviadas: {alertas_enviadas}")
+
+
+if __name__ == "__main__":
+    main()
+
