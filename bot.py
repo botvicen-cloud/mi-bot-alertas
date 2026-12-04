@@ -184,19 +184,20 @@ def evaluate_ticker(
     ret_1m = (price / float(close.iloc[-21]) - 1.0) * 100.0
     ret_3m = (price / float(close.iloc[-63]) - 1.0) * 100.0
     rs_diff = ret_3m - spy_ret_3m
-
     aligned = pd.concat([close, spy_close], axis=1, join="inner").dropna()
-    if len(aligned) >= 60:
+    if len(aligned) >= 90:
         rs_line = aligned.iloc[:, 0] / aligned.iloc[:, 1]
-        rs_pct_from_high = ((float(rs_line.iloc[-1]) / float(rs_line.tail(60).max())) - 1.0) * 100.0
+        rs_curr = float(rs_line.iloc[-1])
+        rs_peak_10d = float(rs_line.tail(10).max())
+        rs_max_90d = float(rs_line.tail(90).max())
+        # El impulso de los últimos 10 días marcó máximos de 90d y ahora la RS hace pullback
+        rs_en_maximos = (rs_peak_10d >= rs_max_90d * 0.995) and (rs_curr <= rs_peak_10d)
+        rs_pct_from_high = ((rs_peak_10d / rs_max_90d) - 1.0) * 100.0
     else:
+        rs_en_maximos = False
         rs_pct_from_high = -5.0
 
-    rs_en_maximos = rs_pct_from_high >= -2.0
-    candle_range = max(curr_high - curr_low, 1e-6)
-    close_pos = (price - curr_low) / candle_range
 
-    signals = []
 
     # ESTRATEGIA 1: PULLBACK ORDENADO A CINTA EMA 8 - 21 - 39
     tendencia_alcista = (e8 > e21 > e39) and (price > s200) and (s200 >= s200_prev)
@@ -338,7 +339,8 @@ def main() -> None:
 
     for rank, sig in enumerate(candidatas, start=1):
         try:
-            badge_rs = " 🏆 <b>RS EN MÁXIMOS</b>" if sig["rs_en_maximos"] else ""
+            badge_rs = " 🏆 <b>IMPULSO RS MÁX</b>" if sig["rs_en_maximos"] else ""
+
             tv_ticker = sig["ticker"].replace("=F", "1!")
             tv_url = f"https://tradingview.com{tv_ticker}"
             msg = (
