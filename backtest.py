@@ -66,7 +66,10 @@ def compute_indicators(df: pd.DataFrame, spy_close: pd.Series) -> pd.DataFrame:
     df["rs_diff"] = df["ret_3m"] - spy_ret_3m.reindex(df.index)
 
     rs_line = close / spy_close.reindex(df.index)
-    df["rs_from_high"] = ((rs_line / rs_line.rolling(60).max()) - 1.0) * 100.0
+    rs_peak_10d = rs_line.rolling(10).max()
+    rs_max_90d = rs_line.rolling(90).max()
+    df["rs_from_high"] = ((rs_peak_10d / rs_max_90d) - 1.0) * 100.0
+
     df["low_60"] = low.rolling(60).min()
     return df
 
@@ -123,10 +126,10 @@ def main() -> None:
             if not is_index:
                 if r["Close"] < MIN_PRECIO or r["avg_vol"] < MIN_VOLUMEN or r["adr_pct"] < MIN_ADR_PCT:
                     continue
-
+            rs_max = (r["rs_from_high"] >= -0.5) and (r["Close"] < r["High"])
             c_range = max(r["High"] - r["Low"], 1e-6)
             close_pos = (r["Close"] - r["Low"]) / c_range
-            rs_max = r["rs_from_high"] >= -2.0
+            
 
             # ESTRATEGIA 1: PULLBACK EMA 8/21/39
             if (
