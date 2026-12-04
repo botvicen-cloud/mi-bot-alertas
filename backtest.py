@@ -163,35 +163,35 @@ def main() -> None:
         return
 
 
-         res.to_csv("resultados_backtest.csv", index=False)
+     res.to_csv("resultados_backtest.csv", index=False)
 
-    with pd.ExcelWriter("resultados_backtest.xlsx", engine="openpyxl") as writer:
-        res.to_excel(writer, sheet_name="Operaciones", index=False)
-        res.groupby(["estrategia", "rs_max"])["r_neto"].agg(["count", "mean", "sum"]).to_excel(writer, sheet_name="Resumen")
+with pd.ExcelWriter("resultados_backtest.xlsx", engine="openpyxl") as writer:
+    res.to_excel(writer, sheet_name="Operaciones", index=False)
+    res.groupby(["estrategia", "rs_max"])["r_neto"].agg(["count", "mean", "sum"]).to_excel(writer, sheet_name="Resumen")
 
-    def stats(sub: pd.DataFrame, nombre: str) -> str:
-        if sub.empty:
-            return f"<b>{nombre}</b>: 0 trades\n"
-        win_rate = (sub["r_neto"] > 0).mean() * 100
-        avg_r = sub["r_neto"].mean()
-        total_r = sub["r_neto"].sum()
-        return (
-            f"<b>{nombre}</b> ({len(sub)} trades)\n"
-            f"  • Acierto (>0R): <b>{win_rate:.1f}%</b>\n"
-            f"  • Esperanza: <b>{avg_r:+.2f}R</b>/trade | Total: <b>{total_r:+.1f}R</b>\n"
-        )
-
-    reporte = (
-        f"📊 <b>BACKTEST HISTÓRICO ({PERIODO_BACKTEST})</b>\n"
-        f"Gestión: 50% cierre en 2R (+BE) + 50% en 3R\n"
-        f"--------------------\n"
-        + stats(res, "1. GLOBAL (Todas)")
-        + stats(res[res["estrategia"] == "PULLBACK"], "2. PULLBACK EMA 8/21/39")
-        + stats(res[(res["estrategia"] == "PULLBACK") & (res["rs_max"])], "3. PULLBACK + 🏆 RS MÁXIMOS")
-        + stats(res[res["estrategia"] == "GIRO_SOPORTE"], "4. GIRO EN SOPORTE")
+def stats(sub: pd.DataFrame, nombre: str) -> str:
+    if sub.empty:
+        return f"<b>{nombre}</b>: 0 trades\n"
+    win_rate = (sub["r_neto"] > 0).mean() * 100
+    avg_r = sub["r_neto"].mean()
+    total_r = sub["r_neto"].sum()
+    return (
+        f"<b>{nombre}</b> ({len(sub)} trades)\n"
+        f"  • Acierto (>0R): <b>{win_rate:.1f}%</b>\n"
+        f"  • Esperanza: <b>{avg_r:+.2f}R</b>/trade | Total: <b>{total_r:+.1f}R</b>\n"
     )
-    print(reporte.replace("<b>", "").replace("</b>", ""))
-    send_telegram(reporte)
+
+reporte = (
+    f"📊 <b>BACKTEST HISTÓRICO ({PERIODO_BACKTEST})</b>\n"
+    f"Gestión: 50% cierre en 2R (+BE) + 50% en 3R\n"
+    f"--------------------\n"
+    + stats(res, "1. GLOBAL (Todas)")
+    + stats(res[res["estrategia"] == "PULLBACK"], "2. PULLBACK EMA 8/21/39")
+    + stats(res[(res["estrategia"] == "PULLBACK") & (res["rs_max"])], "3. PULLBACK + 🏆 RS MÁXIMOS")
+    + stats(res[res["estrategia"] == "GIRO_SOPORTE"], "4. GIRO EN SOPORTE")
+)
+print(reporte.replace("<b>", "").replace("</b>", ""))
+send_telegram(reporte)
 
 
 if __name__ == "__main__":
