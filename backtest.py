@@ -162,8 +162,9 @@ def main() -> None:
         print("No se encontraron operaciones.")
         return
 
+
     res.to_csv("resultados_backtest.csv", index=False)
-        with pd.ExcelWriter("resultados_backtest.xlsx", engine="openpyxl") as writer:
+    with pd.ExcelWriter("resultados_backtest.xlsx", engine="openpyxl") as writer:
         res.to_excel(writer, sheet_name="Operaciones", index=False)
         res.groupby(["estrategia", "rs_max"])["r_neto"].agg(["count", "mean", "sum"]).to_excel(writer, sheet_name="Resumen")
 
