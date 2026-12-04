@@ -156,8 +156,7 @@ def main() -> None:
                 sim = simulate_trade(df, i, r["Close"], stop, r["Close"] + 2 * risk, r["Close"] + 3 * risk)
                 trades.append({"ticker": ticker, "estrategia": "GIRO_SOPORTE", "rs_max": rs_max, **sim})
                 last_trade_idx = i
-
-      res = pd.DataFrame(trades)
+    res = pd.DataFrame(trades)
     if res.empty:
         print("No se encontraron operaciones.")
         return
