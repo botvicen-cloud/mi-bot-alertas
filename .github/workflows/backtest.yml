@@ -27,9 +27,9 @@ jobs:
           CHAT_ID: ${{ secrets.CHAT_ID }}
         run: python backtest.py
 
-      - name: Guardar CSV de resultados
+      - name: Guardar CSV y Excel de resultados
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add resultados_backtest.csv resultados_backtest.xlsx || true
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Resultados backtest 3y" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Resultados backtest 3y" && git pull --rebase && git push)
