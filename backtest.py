@@ -163,11 +163,11 @@ def main() -> None:
         return
 
 
-    res.to_csv("resultados_backtest.csv", index=False)
+         res.to_csv("resultados_backtest.csv", index=False)
+
     with pd.ExcelWriter("resultados_backtest.xlsx", engine="openpyxl") as writer:
         res.to_excel(writer, sheet_name="Operaciones", index=False)
         res.groupby(["estrategia", "rs_max"])["r_neto"].agg(["count", "mean", "sum"]).to_excel(writer, sheet_name="Resumen")
-
 
     def stats(sub: pd.DataFrame, nombre: str) -> str:
         if sub.empty:
