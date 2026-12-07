@@ -52,6 +52,7 @@ def can_alert(state: dict, key: str) -> bool:
     last_dt = datetime.fromisoformat(last_ts)
     return datetime.now(timezone.utc) - last_dt > timedelta(hours=COOLDOWN_HORAS)
 
+
 def append_history(sig: dict, rank: int) -> None:
     file_exists = os.path.exists(HISTORY_FILE)
     headers = [
@@ -59,11 +60,8 @@ def append_history(sig: dict, rank: int) -> None:
         "precio_entrada", "stop_loss", "tp1_2r", "tp2_3r", "acciones_sugeridas",
         "adr_pct", "atr", "ret_3m_pct", "rs_vs_spy_pct", "rsi_14"
     ]
-    def fmt(val: float, dec: int = 2) -> str:
-        return f"{val:.{dec}f}".replace(".", ",")
-
     with open(HISTORY_FILE, "a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f, delimiter=";")
+        writer = csv.writer(f)
         if not file_exists:
             writer.writerow(headers)
         writer.writerow([
@@ -73,16 +71,16 @@ def append_history(sig: dict, rank: int) -> None:
             sig["ticker"],
             sig["strategy"],
             sig["rs_en_maximos"],
-            fmt(sig["price"]),
-            fmt(sig["stop"]),
-            fmt(sig["tp1"]),
-            fmt(sig["tp2"]),
+            round(sig["price"], 2),
+            round(sig["stop"], 2),
+            round(sig["tp1"], 2),
+            round(sig["tp2"], 2),
             sig["shares"],
-            fmt(sig["adr_pct"]),
-            fmt(sig["atr"]),
-            fmt(sig["ret_3m"]),
-            fmt(sig["rs_diff"]),
-            fmt(sig["rsi"], 1),
+            round(sig["adr_pct"], 2),
+            round(sig["atr"], 2),
+            round(sig["ret_3m"], 2),
+            round(sig["rs_diff"], 2),
+            round(sig["rsi"], 1),
         ])
 
 
