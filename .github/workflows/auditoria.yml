@@ -21,15 +21,18 @@ jobs:
       - name: Instalar librerías
         run: pip install -r requirements.txt
 
-      - name: Ejecutar auditoría real
+       - name: Ejecutar bot de alertas y auditoría
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-        run: python auditoria.py
+        run: |
+          python bot.py
+          python auditoria.py
 
-      - name: Guardar Excel de auditoría
+      - name: Guardar memoria e historial de alertas
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add auditoria_real.xlsx || true
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Actualizar auditoria real" && git pull --rebase && git push)
+          git add estado.json historial_alertas.csv auditoria_real.csv auditoria_real.xlsx || true
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Actualizar alertas y auditoria" && git pull --rebase && git push)
+
