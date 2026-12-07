@@ -1,6 +1,10 @@
-
+import csv
+import json
 import os
 import re
+import sys
+from datetime import datetime, timedelta, timezone
+
 import numpy as np
 import pandas as pd
 import requests
@@ -8,191 +12,374 @@ import yfinance as yf
 
 from universe import ACCIONES_UNIVERSO, INDICES_Y_FUTUROS
 
-PERIODO_BACKTEST = "3y"       # 3 años de historial
+# ==========================================
+# PARÁMETROS DE FILTRO Y GESTIÓN DE RIESGO
+# ==========================================
 MIN_ADR_PCT = 3.2
 MIN_VOLUMEN = 1_000_000
 MIN_PRECIO = 10.0
-MAX_DIAS_HOLD = 25            # Si en 25 sesiones no toca SL ni TP, se cierra a mercado
-COOLDOWN_VELAS = 10           # Evita repetir entrada en el mismo activo en menos de 10 sesiones
+MIN_SCORE_PULLBACK = 65       # Filtro de calidad mínima para Pullbacks (0-100)
+MIN_SCORE_GIRO = 55           # Filtro de calidad mínima para Giros en Soporte (0-100)
+COOLDOWN_HORAS = 48
+RIESGO_USD_OPERACION = 100.0  # Dólares máximos a arriesgar si toca el Stop Loss
+
+STATE_FILE = "estado.json"
+HISTORY_FILE = "historial_alertas.csv"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 CHAT_ID = os.environ.get("CHAT_ID")
 
 
+def load_state() -> dict:
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+
+def save_state(state: dict) -> None:
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+
+
+def can_alert(state: dict, key: str) -> bool:
+    last_ts = state.get(key)
+    if not last_ts:
+        return True
+    last_dt = datetime.fromisoformat(last_ts)
+    return datetime.now(timezone.utc) - last_dt > timedelta(hours=COOLDOWN_HORAS)
+
+
+def append_history(sig: dict, rank: int) -> None:
+    file_exists = os.path.exists(HISTORY_FILE)
+    headers = [
+        "fecha_utc", "rank", "score", "ticker", "estrategia", "rs_en_maximos",
+        "precio_entrada", "stop_loss", "tp1_2r", "tp2_3r", "acciones_sugeridas",
+        "adr_pct", "atr", "ret_3m_pct", "rs_vs_spy_pct", "rsi_14"
+    ]
+    with open(HISTORY_FILE, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow(headers)
+        writer.writerow([
+            datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
+            rank,
+            sig["score"],
+            sig["ticker"],
+            sig["strategy"],
+            sig["rs_en_maximos"],
+            round(sig["price"], 2),
+            round(sig["stop"], 2),
+            round(sig["tp1"], 2),
+            round(sig["tp2"], 2),
+            sig["shares"],
+            round(sig["adr_pct"], 2),
+            round(sig["atr"], 2),
+            round(sig["ret_3m"], 2),
+            round(sig["rs_diff"], 2),
+            round(sig["rsi"], 1),
+        ])
+
+
+def compute_rsi(close: pd.Series, period: int = 14) -> pd.Series:
+    delta = close.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    rsi = 100 - (100 / (1 + rs))
+    return rsi.fillna(100.0).where(avg_loss.notna())
+
+
+def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    high = df["High"]
+    low = df["Low"]
+    close_prev = df["Close"].shift(1)
+    tr = pd.concat(
+        [high - low, (high - close_prev).abs(), (low - close_prev).abs()],
+        axis=1,
+    ).max(axis=1)
+    return tr.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+
+
+def compute_adr_pct(df: pd.DataFrame, period: int = 20) -> float:
+    daily_range_pct = ((df["High"] - df["Low"]) / df["Low"]) * 100.0
+    return float(daily_range_pct.tail(period).mean())
+
+
 def send_telegram(message: str) -> None:
     if not TELEGRAM_TOKEN or not CHAT_ID:
-        return
+        raise RuntimeError("Faltan TELEGRAM_TOKEN o CHAT_ID")
     match = re.search(r"\d{8,12}:[A-Za-z0-9_-]{30,50}", TELEGRAM_TOKEN)
     if not match:
-        return
-    url = "https://api." + "telegram.org" + "/bot" + match.group(0) + "/sendMessage"
-    requests.post(
+        raise ValueError("El secreto TELEGRAM_TOKEN no contiene un token válido")
+    token_limpio = match.group(0)
+    chat_limpio = str(CHAT_ID).strip()
+    url = "https://api." + "telegram.org" + "/bot" + token_limpio + "/sendMessage"
+    resp = requests.post(
         url,
-        data={"chat_id": str(CHAT_ID).strip(), "text": message, "parse_mode": "HTML"},
+        data={
+            "chat_id": chat_limpio,
+            "text": message,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        },
         timeout=20,
     )
+    resp.raise_for_status()
 
 
-def compute_indicators(df: pd.DataFrame, spy_close: pd.Series) -> pd.DataFrame:
+def evaluate_ticker(
+    ticker: str,
+    df: pd.DataFrame,
+    spy_close: pd.Series,
+    spy_ret_3m: float,
+    spy_bullish: bool,
+    is_index: bool,
+) -> list[dict]:
     df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
+    if len(df) < 205:
+        return []
+
     close = df["Close"]
     high = df["High"]
     low = df["Low"]
+    open_ = df["Open"]
+    vol = df["Volume"]
 
-    df["adr_pct"] = (((high - low) / low) * 100.0).rolling(20).mean()
-    df["avg_vol"] = df["Volume"].rolling(20).mean()
-    df["ema8"] = close.ewm(span=8, adjust=False).mean()
-    df["ema21"] = close.ewm(span=21, adjust=False).mean()
-    df["ema39"] = close.ewm(span=39, adjust=False).mean()
-    df["sma200"] = close.rolling(200).mean()
-    df["sma200_prev"] = df["sma200"].shift(10)
+    price = float(close.iloc[-1])
+    prev_close = float(close.iloc[-2])
+    prev_high = float(high.iloc[-2])
+    curr_low = float(low.iloc[-1])
+    prev_low = float(low.iloc[-2])
+    curr_high = float(high.iloc[-1])
+    curr_open = float(open_.iloc[-1])
 
-    tr = pd.concat(
-        [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
-        axis=1,
-    ).max(axis=1)
-    df["atr"] = tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    avg_vol_20 = float(vol.tail(20).mean())
+    curr_vol = float(vol.iloc[-1])
+    prev_vol = float(vol.iloc[-2])
+    adr_pct = compute_adr_pct(df, 20)
 
-    delta = close.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    df["rsi"] = (100 - (100 / (1 + rs))).fillna(100.0)
-    df["rsi_min3"] = df["rsi"].rolling(3).min()
+    if not is_index:
+        if price < MIN_PRECIO or avg_vol_20 < MIN_VOLUMEN or adr_pct < MIN_ADR_PCT:
+            return []
 
-    df["ret_1m"] = (close / close.shift(21) - 1.0) * 100.0
-    df["ret_3m"] = (close / close.shift(63) - 1.0) * 100.0
-    spy_ret_3m = (spy_close / spy_close.shift(63) - 1.0) * 100.0
-    df["rs_diff"] = df["ret_3m"] - spy_ret_3m.reindex(df.index)
+    ema8 = close.ewm(span=8, adjust=False).mean()
+    ema21 = close.ewm(span=21, adjust=False).mean()
+    ema39 = close.ewm(span=39, adjust=False).mean()
+    sma200 = close.rolling(200).mean()
 
-    rs_line = close / spy_close.reindex(df.index)
-    rs_peak_10d = rs_line.rolling(10).max()
-    rs_max_90d = rs_line.rolling(90).max()
-    df["rs_from_high"] = ((rs_peak_10d / rs_max_90d) - 1.0) * 100.0
+    e8 = float(ema8.iloc[-1])
+    e21 = float(ema21.iloc[-1])
+    e39 = float(ema39.iloc[-1])
+    s200 = float(sma200.iloc[-1])
+    s200_prev = float(sma200.iloc[-10])
 
-    df["low_60"] = low.rolling(60).min()
-    return df
+    atr = float(compute_atr(df, 14).iloc[-1])
+    rsi_series = compute_rsi(close, 14)
+    rsi = float(rsi_series.iloc[-1])
+    rsi_min_3d = float(rsi_series.tail(3).min())
 
+    ret_1m = (price / float(close.iloc[-21]) - 1.0) * 100.0
+    ret_3m = (price / float(close.iloc[-63]) - 1.0) * 100.0
+    rs_diff = ret_3m - spy_ret_3m
 
-def simulate_trade(df: pd.DataFrame, idx: int, entry: float, stop: float, tp1: float, tp2: float) -> dict:
-    risk = entry - stop
-    hit_tp1 = False
-    for step in range(1, min(MAX_DIAS_HOLD + 1, len(df) - idx)):
-        row = df.iloc[idx + step]
-        # Si toca Stop Loss en la vela
-        if row["Low"] <= stop:
-            r_final = 1.0 if hit_tp1 else -1.0  # Si ya tocó TP1 (2R) y movimos SL a breakeven, salimos con +1R neto
-            return {"resultado": "TP1_BE" if hit_tp1 else "STOP", "r_neto": r_final, "dias": step}
-        if not hit_tp1 and row["High"] >= tp1:
-            hit_tp1 = True
-        if row["High"] >= tp2:
-            # 50% cerrado en 2R + 50% cerrado en 3R = +2.5R promedio
-            return {"resultado": "TP2", "r_neto": 2.5, "dias": step}
+    aligned = pd.concat([close, spy_close], axis=1, join="inner").dropna()
+    if len(aligned) >= 90:
+        rs_line = aligned.iloc[:, 0] / aligned.iloc[:, 1]
+        rs_curr = float(rs_line.iloc[-1])
+        rs_peak_10d = float(rs_line.tail(10).max())
+        rs_max_90d = float(rs_line.tail(90).max())
+        rs_en_maximos = (rs_peak_10d >= rs_max_90d * 0.995) and (rs_curr <= rs_peak_10d)
+        rs_pct_from_high = ((rs_peak_10d / rs_max_90d) - 1.0) * 100.0
+    else:
+        rs_en_maximos = False
+        rs_pct_from_high = -5.0
 
-    # Cierre por tiempo tras MAX_DIAS_HOLD sesiones
-    exit_price = float(df.iloc[min(idx + MAX_DIAS_HOLD, len(df) - 1)]["Close"])
-    rem_r = (exit_price - entry) / risk
-    r_final = (1.0 + 0.5 * rem_r) if hit_tp1 else rem_r
-    return {"resultado": "TIEMPO", "r_neto": round(r_final, 2), "dias": MAX_DIAS_HOLD}
+    candle_range = max(curr_high - curr_low, 1e-6)
+    close_pos = (price - curr_low) / candle_range
+    signals = []
+
+    # ESTRATEGIA 1: PULLBACK ORDENADO A CINTA EMA 8 - 21 - 39
+    regimen_ok = True if is_index else spy_bullish
+    tendencia_alcista = (e8 > e21 > e39) and (price > s200) and (s200 >= s200_prev)
+    fuerza_relativa_ok = True if is_index else (rs_diff > 0)
+    toca_cinta = (min(curr_low, prev_low) <= e8 * 1.005) and (price >= e39 * 0.995)
+    no_sobreextendido = ((price - e21) / max(atr, 1e-6)) <= 2.2
+    volumen_seco = (curr_vol < avg_vol_20 * 1.15) or (prev_vol < avg_vol_20 * 0.85)
+    rechazo_alcista = (close_pos >= 0.55) and (price >= curr_open or price > prev_close)
+
+    if regimen_ok and tendencia_alcista and fuerza_relativa_ok and toca_cinta and no_sobreextendido and volumen_seco and rechazo_alcista:
+        pts_crecimiento = min(max(ret_3m, 0.0) * 0.7 + max(ret_1m, 0.0) * 0.8, 35.0)
+        pts_rs_high = max(0.0, 30.0 + (rs_pct_from_high * 4.0))
+        vol_ratio = min(curr_vol, prev_vol) / max(avg_vol_20, 1.0)
+        pts_volumen = max(0.0, min((1.1 - vol_ratio) * 35.0, 20.0))
+        pts_adr = min(max(adr_pct - 2.5, 0.0) * 3.0, 15.0)
+        quality_score = int(round(min(pts_crecimiento + pts_rs_high + pts_volumen + pts_adr, 100)))
+
+        if quality_score >= MIN_SCORE_PULLBACK:
+            stop_loss = min(curr_low, prev_low, e39) - (0.3 * atr)
+            risk = max(price - stop_loss, 0.5 * atr)
+            shares = max(1, int(RIESGO_USD_OPERACION // risk))
+            signals.append({
+                "strategy": "PULLBACK_EMA_8_21",
+                "title": "📈 PULLBACK EN TENDENCIA (EMA 8/21/39)",
+                "ticker": ticker,
+                "score": quality_score,
+                "rs_en_maximos": rs_en_maximos,
+                "ret_3m": ret_3m,
+                "price": price,
+                "adr_pct": adr_pct,
+                "atr": atr,
+                "rsi": rsi,
+                "rs_diff": rs_diff,
+                "e8": e8,
+                "e21": e21,
+                "e39": e39,
+                "stop": stop_loss,
+                "tp1": price + (2.0 * risk),
+                "tp2": price + (3.0 * risk),
+                "shares": shares,
+            })
+
+          # ESTRATEGIA 2: GIRO EN ZONA DE DEMANDA / SOBREVENTA EXTREMA
+    sobreventa_previa = rsi_min_3d < 34.0
+    cerca_soporte = (min(curr_low, prev_low) <= float(low.tail(60).min()) * 1.02) or (abs(price - s200) <= 1.2 * atr)
+    vela_giro = (price > curr_open) and (price > prev_high or price > e8) and (close_pos >= 0.60)
+    volumen_giro = curr_vol > prev_vol
+
+    if sobreventa_previa and cerca_soporte and vela_giro and volumen_giro:
+        pts_sobreventa = min(max(36.0 - rsi_min_3d, 0.0) * 3.5, 35.0)
+        vol_exp = curr_vol / max(avg_vol_20, 1.0)
+        pts_vol_giro = min(max(vol_exp - 0.8, 0.0) * 25.0, 30.0)
+        pts_tend_fondo = 20.0 if price >= s200 * 0.98 else 5.0
+        pts_adr = min(max(adr_pct - 2.5, 0.0) * 3.0, 15.0)
+        quality_score = int(round(min(pts_sobreventa + pts_vol_giro + pts_tend_fondo + pts_adr, 100)))
+
+        if quality_score >= MIN_SCORE_GIRO:
+            stop_loss = min(curr_low, prev_low) - (0.4 * atr)
+            risk = max(price - stop_loss, 0.5 * atr)
+            shares = max(1, int(RIESGO_USD_OPERACION // risk))
+            signals.append({
+                "strategy": "GIRO_SOPORTE",
+                "title": "🔄 GIRO EN SOPORTE / SOBREVENTA",
+                "ticker": ticker,
+                "score": quality_score,
+                "rs_en_maximos": rs_en_maximos,
+                "ret_3m": ret_3m,
+                "price": price,
+                "adr_pct": adr_pct,
+                "atr": atr,
+                "rsi": rsi,
+                "rs_diff": rs_diff,
+                "e8": e8,
+                "e21": e21,
+                "e39": e39,
+                "stop": stop_loss,
+                "tp1": price + (2.0 * risk),
+                "tp2": price + (3.0 * risk),
+                "shares": shares,
+            })
+
+    return signals
 
 
 def main() -> None:
-    universo = list(dict.fromkeys(INDICES_Y_FUTUROS + ACCIONES_UNIVERSO))
-    print(f"Descargando {PERIODO_BACKTEST} de datos para {len(universo)} activos...")
+    universo_total = list(dict.fromkeys(INDICES_Y_FUTUROS + ACCIONES_UNIVERSO))
+    print(f"Iniciando escáner sobre {len(universo_total)} activos...")
 
     raw = yf.download(
-        universo, period=PERIODO_BACKTEST, interval="1d",
-        group_by="ticker", auto_adjust=True, progress=False, threads=False
+        universo_total,
+        period="1y",
+        interval="1d",
+        group_by="ticker",
+        auto_adjust=True,
+        progress=False,
+        threads=False,
     )
-    spy_close = raw["SPY"]["Close"].dropna()
-    trades = []
 
-    for ticker in universo:
-        if ticker not in raw.columns.get_level_values(0):
-            continue
-        df = compute_indicators(raw[ticker], spy_close)
-        if len(df) < 220:
-            continue
+    if raw is None or raw.empty:
+        print("Error: No se pudieron descargar datos de mercado.")
+        sys.exit(1)
 
-        is_index = ticker in INDICES_Y_FUTUROS
-        last_trade_idx = -999
+    try:
+        spy_df = raw["SPY"].dropna(subset=["Close"])
+        spy_close = spy_df["Close"]
+        spy_ret_3m = (float(spy_close.iloc[-1]) / float(spy_close.iloc[-63]) - 1.0) * 100.0
+        spy_ema21 = float(spy_close.ewm(span=21, adjust=False).mean().iloc[-1])
+        spy_bullish = float(spy_close.iloc[-1]) >= spy_ema21
+    except Exception:
+        spy_close = pd.Series(dtype=float)
+        spy_ret_3m = 0.0
+        spy_bullish = True
 
-        for i in range(205, len(df) - 2):
-            if i - last_trade_idx < COOLDOWN_VELAS:
+    print(f"Régimen de mercado SPY >= EMA21: {spy_bullish} (Retorno 3m SPY: {spy_ret_3m:+.1f}%)")
+
+    state = load_state()
+    candidatas = []
+    activos_filtrados_adr = 0
+
+    for ticker in universo_total:
+        try:
+            if ticker not in raw.columns.get_level_values(0):
                 continue
-            r = df.iloc[i]
-            prev = df.iloc[i - 1]
+            df_t = raw[ticker].copy()
+            is_index = ticker in INDICES_Y_FUTUROS
 
-            if not is_index:
-                if r["Close"] < MIN_PRECIO or r["avg_vol"] < MIN_VOLUMEN or r["adr_pct"] < MIN_ADR_PCT:
+            if not is_index and len(df_t.dropna()) >= 25:
+                if compute_adr_pct(df_t.dropna(), 20) >= MIN_ADR_PCT and float(df_t["Volume"].tail(20).mean()) >= MIN_VOLUMEN:
+                    activos_filtrados_adr += 1
+
+            signals = evaluate_ticker(ticker, df_t, spy_close, spy_ret_3m, spy_bullish, is_index)
+            for sig in signals:
+                state_key = f"{sig['ticker']}_{sig['strategy']}"
+                if not can_alert(state, state_key):
+                    print(f"[OMITIDA POR COOLDOWN] {state_key}")
                     continue
-            rs_max = (r["rs_from_high"] >= -0.5) and (r["Close"] < r["High"])
-            c_range = max(r["High"] - r["Low"], 1e-6)
-            close_pos = (r["Close"] - r["Low"]) / c_range
-            
+                sig["state_key"] = state_key
+                candidatas.append(sig)
 
-            # ESTRATEGIA 1: PULLBACK EMA 8/21/39
-            if (
-                (r["ema8"] > r["ema21"] > r["ema39"]) and (r["Close"] > r["sma200"])
-                and (r["sma200"] >= r["sma200_prev"]) and (is_index or r["rs_diff"] > 0)
-                and (min(r["Low"], prev["Low"]) <= r["ema8"] * 1.005) and (r["Close"] >= r["ema39"] * 0.995)
-                and ((r["Close"] - r["ema21"]) / max(r["atr"], 1e-6) <= 2.2)
-                and (r["Volume"] < r["avg_vol"] * 1.15 or prev["Volume"] < r["avg_vol"] * 0.85)
-                and (close_pos >= 0.55) and (r["Close"] >= r["Open"] or r["Close"] > prev["Close"])
-            ):
-                stop = min(r["Low"], prev["Low"], r["ema39"]) - 0.3 * r["atr"]
-                risk = max(r["Close"] - stop, 0.5 * r["atr"])
-                sim = simulate_trade(df, i, r["Close"], stop, r["Close"] + 2 * risk, r["Close"] + 3 * risk)
-                trades.append({"ticker": ticker, "estrategia": "PULLBACK", "rs_max": rs_max, **sim})
-                last_trade_idx = i
-                continue
+        except Exception as e:
+            print(f"Error analizando {ticker}: {e}")
 
-            # ESTRATEGIA 2: GIRO EN SOPORTE
-            if (
-                (r["rsi_min3"] < 34.0)
-                and (min(r["Low"], prev["Low"]) <= r["low_60"] * 1.02 or abs(r["Close"] - r["sma200"]) <= 1.2 * r["atr"])
-                and (r["Close"] > r["Open"]) and (r["Close"] > prev["High"] or r["Close"] > r["ema8"])
-                and (close_pos >= 0.60) and (r["Volume"] > prev["Volume"])
-            ):
-                stop = min(r["Low"], prev["Low"]) - 0.4 * r["atr"]
-                risk = max(r["Close"] - stop, 0.5 * r["atr"])
-                sim = simulate_trade(df, i, r["Close"], stop, r["Close"] + 2 * risk, r["Close"] + 3 * risk)
-                trades.append({"ticker": ticker, "estrategia": "GIRO_SOPORTE", "rs_max": rs_max, **sim})
-                last_trade_idx = i
-    res = pd.DataFrame(trades)
-    if res.empty:
-        print("No se encontraron operaciones.")
-        return
+    candidatas.sort(key=lambda x: x["score"], reverse=True)
 
-    res.to_csv("resultados_backtest.csv", index=False)
+    alertas_enviadas = 0
+    total_candidatas = len(candidatas)
 
-    with pd.ExcelWriter("resultados_backtest.xlsx", engine="openpyxl") as writer:
-        res.to_excel(writer, sheet_name="Operaciones", index=False)
-        res.groupby(["estrategia", "rs_max"])["r_neto"].agg(["count", "mean", "sum"]).to_excel(writer, sheet_name="Resumen")
+    for rank, sig in enumerate(candidatas, start=1):
+        try:
+            badge_rs = " 🏆 <b>IMPULSO RS MÁX</b>" if sig["rs_en_maximos"] else ""
+            tv_ticker = sig["ticker"].replace("=F", "1!")
+            tv_url = f"https://tradingview.com{tv_ticker}"
+            msg = (
+                f"#{rank}/{total_candidatas} | Calidad: <b>{sig['score']}/100</b>{badge_rs}\n"
+                f"{sig['title']}\n"
+                f"Activo: <b>{sig['ticker']}</b> | Precio: <b>${sig['price']:.2f}</b>\n"
+                f"Crecimiento 3m: <b>{sig['ret_3m']:+.1f}%</b> | RS vs SPY: {sig['rs_diff']:+.1f}%\n"
+                f"ADR (20d): <b>{sig['adr_pct']:.2f}%</b> | ATR: ${sig['atr']:.2f} | RSI: {sig['rsi']:.1f}\n"
+                f"EMAs (8/21/39): {sig['e8']:.2f} / {sig['e21']:.2f} / {sig['e39']:.2f}\n"
+                f"--------------------\n"
+                f"🛑 Stop Loss: <b>${sig['stop']:.2f}</b>\n"
+                f"🎯 Objetivo 1 (2R): <b>${sig['tp1']:.2f}</b>\n"
+                f"🚀 Objetivo 2 (3R): <b>${sig['tp2']:.2f}</b>\n"
+                f"⚖️ Tamaño sugerido (riesgo ${RIESGO_USD_OPERACION:.0f}): <b>{sig['shares']} acc/ctr</b>\n"
+                f"📊 <a href=\"{tv_url}\">Abrir gráfico en TradingView</a>"
+            )
+            send_telegram(msg)
+            append_history(sig, rank)
+            state[sig["state_key"]] = datetime.now(timezone.utc).isoformat()
+            alertas_enviadas += 1
+            print(f"[ALERTA #{rank} ENVIADA] {sig['state_key']} (Score: {sig['score']}/100)")
+        except Exception as e:
+            print(f"Error enviando alerta {sig['state_key']}: {e}")
 
-    def stats(sub: pd.DataFrame, nombre: str) -> str:
-        if sub.empty:
-            return f"<b>{nombre}</b>: 0 trades\n"
-        win_rate = (sub["r_neto"] > 0).mean() * 100
-        avg_r = sub["r_neto"].mean()
-        total_r = sub["r_neto"].sum()
-        return (
-            f"<b>{nombre}</b> ({len(sub)} trades)\n"
-            f"  • Acierto (>0R): <b>{win_rate:.1f}%</b>\n"
-            f"  • Esperanza: <b>{avg_r:+.2f}R</b>/trade | Total: <b>{total_r:+.1f}R</b>\n"
-        )
-
-    reporte = (
-        f"📊 <b>BACKTEST HISTÓRICO ({PERIODO_BACKTEST})</b>\n"
-        f"Gestión: 50% cierre en 2R (+BE) + 50% en 3R\n"
-        f"--------------------\n"
-        + stats(res, "1. GLOBAL (Todas)")
-        + stats(res[res["estrategia"] == "PULLBACK"], "2. PULLBACK EMA 8/21/39")
-        + stats(res[(res["estrategia"] == "PULLBACK") & (res["rs_max"])], "3. PULLBACK + 🏆 RS MÁXIMOS")
-        + stats(res[res["estrategia"] == "GIRO_SOPORTE"], "4. GIRO EN SOPORTE")
-    )
-    print(reporte.replace("<b>", "").replace("</b>", ""))
-    send_telegram(reporte)
+    save_state(state)
+    print(f"Escaneo finalizado. Acciones con ADR >= {MIN_ADR_PCT}%: {activos_filtrados_adr}. Alertas enviadas: {alertas_enviadas}")
 
 
 if __name__ == "__main__":
