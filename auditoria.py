@@ -91,6 +91,7 @@ def main() -> None:
             print(f"Error auditando {t}: {e}")
 
     res_df = pd.DataFrame(resultados)
+    res_df.to_csv("auditoria_real.csv", index=False)
     res_df.to_excel("auditoria_real.xlsx", index=False)
 
     lineas = [f"🔍 <b>AUDITORÍA DE ALERTAS REALES ({len(res_df)})</b>\n--------------------"]
