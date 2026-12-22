@@ -10,18 +10,15 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-from universe import ACCIONES_UNIVERSO, INDICES_Y_FUTUROS
+from universe import ACCIONES_UNIVERSO, INDICES_Y_FUTUROS, SECTOR_MAP, SECTORES_ETFS
 
-# ==========================================
-# PARÁMETROS DE FILTRO Y GESTIÓN DE RIESGO
-# ==========================================
 MIN_ADR_PCT = 3.2
 MIN_VOLUMEN = 1_000_000
 MIN_PRECIO = 10.0
-MIN_SCORE_PULLBACK = 75       # Filtro de calidad mínima para Pullbacks (0-100)
-MIN_SCORE_GIRO = 55           # Filtro de calidad mínima para Giros en Soporte (0-100)
-COOLDOWN_HORAS = 48
-RIESGO_USD_OPERACION = 100.0  # Dólares máximos a arriesgar si toca el Stop Loss
+MIN_SCORE_PULLBACK = 70
+MIN_SCORE_GIRO = 55
+COOLDOWN_HORAS = 240
+RIESGO_USD_OPERACION = 100.0
 
 STATE_FILE = "estado.json"
 HISTORY_FILE = "historial_alertas.csv"
@@ -84,7 +81,6 @@ def append_history(sig: dict, rank: int) -> None:
         ])
 
 
-
 def compute_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     delta = close.diff()
     gain = delta.clip(lower=0)
@@ -141,6 +137,7 @@ def evaluate_ticker(
     spy_ret_3m: float,
     spy_bullish: bool,
     is_index: bool,
+    sector_info: dict,
 ) -> list[dict]:
     df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
     if len(df) < 205:
@@ -190,46 +187,51 @@ def evaluate_ticker(
     rs_diff = ret_3m - spy_ret_3m
 
     aligned = pd.concat([close, spy_close], axis=1, join="inner").dropna()
-    if len(aligned) >= 90:
+    if len(aligned) >= 126:
         rs_line = aligned.iloc[:, 0] / aligned.iloc[:, 1]
         rs_curr = float(rs_line.iloc[-1])
         rs_peak_10d = float(rs_line.tail(10).max())
-        rs_max_90d = float(rs_line.tail(90).max())
-        rs_en_maximos = (rs_peak_10d >= rs_max_90d * 0.995) and (rs_curr <= rs_peak_10d)
-        rs_pct_from_high = ((rs_peak_10d / rs_max_90d) - 1.0) * 100.0
+        rs_max_126d = float(rs_line.tail(126).max())
+        rs_en_maximos = (rs_peak_10d >= rs_max_126d * 0.995) and (rs_curr >= rs_peak_10d * 0.97)
+        rs_pct_from_high = ((rs_curr / rs_max_126d) - 1.0) * 100.0
     else:
         rs_en_maximos = False
-        rs_pct_from_high = -5.0
+        rs_pct_from_high = -10.0
+
+    sector_etf = SECTOR_MAP.get(ticker, "SPY")
+    sec_data = sector_info.get(sector_etf, {"bullish": True, "rs_diff": 0.0})
+    sector_fuerte = True if is_index else (sec_data["bullish"] and sec_data["rs_diff"] > 0)
 
     candle_range = max(curr_high - curr_low, 1e-6)
     close_pos = (price - curr_low) / candle_range
     signals = []
 
-    # ESTRATEGIA 1: PULLBACK ORDENADO A CINTA EMA 8 - 21 - 39
     regimen_ok = True if is_index else spy_bullish
     tendencia_alcista = (e8 > e21 > e39) and (price > s200) and (s200 >= s200_prev)
-    fuerza_relativa_ok = True if is_index else (rs_diff > 0)
-    toca_cinta = (min(curr_low, prev_low) <= e8 * 1.005) and (price >= e39 * 0.995)
+    fuerza_relativa_ok = True if is_index else (rs_diff > 0 and rs_en_maximos and sector_fuerte)
+    toca_cinta = (min(curr_low, prev_low) <= e8 * 1.005) and (price >= e21 * 0.995)
     no_sobreextendido = ((price - e21) / max(atr, 1e-6)) <= 2.2
     volumen_seco = (curr_vol < avg_vol_20 * 1.15) or (prev_vol < avg_vol_20 * 0.85)
     rechazo_alcista = (close_pos >= 0.55) and (price >= curr_open or price > prev_close)
 
     if regimen_ok and tendencia_alcista and fuerza_relativa_ok and toca_cinta and no_sobreextendido and volumen_seco and rechazo_alcista:
-        pts_crecimiento = min(max(ret_3m, 0.0) * 0.7 + max(ret_1m, 0.0) * 0.8, 35.0)
-        pts_rs_high = max(0.0, 30.0 + (rs_pct_from_high * 4.0))
+        pts_crecimiento = min(max(ret_3m, 0.0) * 0.6 + max(ret_1m, 0.0) * 0.7, 30.0)
+        pts_rs_high = max(0.0, 35.0 + (rs_pct_from_high * 5.0))
         vol_ratio = min(curr_vol, prev_vol) / max(avg_vol_20, 1.0)
         pts_volumen = max(0.0, min((1.1 - vol_ratio) * 35.0, 20.0))
         pts_adr = min(max(adr_pct - 2.5, 0.0) * 3.0, 15.0)
         quality_score = int(round(min(pts_crecimiento + pts_rs_high + pts_volumen + pts_adr, 100)))
 
         if quality_score >= MIN_SCORE_PULLBACK:
-            stop_loss = min(curr_low, prev_low, e39) - (0.3 * atr)
+            stop_loss = min(curr_low, prev_low, e21) - (0.35 * atr)
             risk = max(price - stop_loss, 0.5 * atr)
             shares = max(1, int(RIESGO_USD_OPERACION // risk))
             signals.append({
                 "strategy": "PULLBACK_EMA_8_21",
-                "title": "📈 PULLBACK EN TENDENCIA (EMA 8/21/39)",
+                "title": "📈 PULLBACK LÍDER RS (EMA 8/21)",
                 "ticker": ticker,
+                "sector_etf": sector_etf,
+                "sector_rs": sec_data["rs_diff"],
                 "score": quality_score,
                 "rs_en_maximos": rs_en_maximos,
                 "ret_3m": ret_3m,
@@ -246,7 +248,7 @@ def evaluate_ticker(
                 "tp2": price + (3.0 * risk),
                 "shares": shares,
             })
-    # ESTRATEGIA 2: GIRO EN ZONA DE DEMANDA / SOBREVENTA EXTREMA
+
     sobreventa_previa = rsi_min_3d < 34.0
     cerca_soporte = (min(curr_low, prev_low) <= float(low.tail(60).min()) * 1.02) or (abs(price - s200) <= 1.2 * atr)
     vela_giro = (price > curr_open) and (price > prev_high or price > e8) and (close_pos >= 0.60)
@@ -268,119 +270,117 @@ def evaluate_ticker(
                 "strategy": "GIRO_SOPORTE",
                 "title": "🔄 GIRO EN SOPORTE / SOBREVENTA",
                 "ticker": ticker,
-                "score": quality_score,
-                "rs_en_maximos": rs_en_maximos,
-                "ret_3m": ret_3m,
-                "price": price,
-                "adr_pct": adr_pct,
-                "atr": atr,
-                "rsi": rsi,
-                "rs_diff": rs_diff,
-                "e8": e8,
-                "e21": e21,
-                "e39": e39,
-                "stop": stop_loss,
-                "tp1": price + (2.0 * risk),
-                "tp2": price + (3.0 * risk),
-                "shares": shares,
-            })
-
-    return signals
-
-
+"sector_etf": sector_etf,
+"sector_rs": sec_data["rs_diff"],
+"score": quality_score,
+"rs_en_maximos": rs_en_maximos,
+"ret_3m": ret_3m,
+"price": price,
+"adr_pct": adr_pct,
+"atr": atr,
+"rsi": rsi,
+"rs_diff": rs_diff,
+"e8": e8,
+"e21": e21,
+"e39": e39,
+"stop": stop_loss,
+"tp1": price + (2.0 * risk),
+"tp2": price + (3.0 * risk),
+"shares": shares,
+})
+return signals
 def main() -> None:
-    universo_total = list(dict.fromkeys(INDICES_Y_FUTUROS + ACCIONES_UNIVERSO))
-    print(f"Iniciando escáner sobre {len(universo_total)} activos...")
-
-    raw = yf.download(
-        universo_total,
-        period="1y",
-        interval="1d",
-        group_by="ticker",
-        auto_adjust=True,
-        progress=False,
-        threads=False,
-    )
-
-    if raw is None or raw.empty:
-        print("Error: No se pudieron descargar datos de mercado.")
-        sys.exit(1)
-
-    try:
-        spy_df = raw["SPY"].dropna(subset=["Close"])
-        spy_close = spy_df["Close"]
-        spy_ret_3m = (float(spy_close.iloc[-1]) / float(spy_close.iloc[-63]) - 1.0) * 100.0
-        spy_ema21 = float(spy_close.ewm(span=21, adjust=False).mean().iloc[-1])
-        spy_bullish = float(spy_close.iloc[-1]) >= spy_ema21
-    except Exception:
-        spy_close = pd.Series(dtype=float)
-        spy_ret_3m = 0.0
-        spy_bullish = True
-
-    print(f"Régimen de mercado SPY >= EMA21: {spy_bullish} (Retorno 3m SPY: {spy_ret_3m:+.1f}%)")
-
-    state = load_state()
-    candidatas = []
-    activos_filtrados_adr = 0
-
-    for ticker in universo_total:
-        try:
-            if ticker not in raw.columns.get_level_values(0):
-                continue
-            df_t = raw[ticker].copy()
-            is_index = ticker in INDICES_Y_FUTUROS
-
-            if not is_index and len(df_t.dropna()) >= 25:
-                if compute_adr_pct(df_t.dropna(), 20) >= MIN_ADR_PCT and float(df_t["Volume"].tail(20).mean()) >= MIN_VOLUMEN:
-                    activos_filtrados_adr += 1
-
-            signals = evaluate_ticker(ticker, df_t, spy_close, spy_ret_3m, spy_bullish, is_index)
-            for sig in signals:
-                state_key = f"{sig['ticker']}_{sig['strategy']}"
-                if not can_alert(state, state_key):
-                    print(f"[OMITIDA POR COOLDOWN] {state_key}")
-                    continue
-                sig["state_key"] = state_key
-                candidatas.append(sig)
-
-        except Exception as e:
-            print(f"Error analizando {ticker}: {e}")
-
-    candidatas.sort(key=lambda x: x["score"], reverse=True)
-
-    alertas_enviadas = 0
-    total_candidatas = len(candidatas)
-
-    for rank, sig in enumerate(candidatas, start=1):
-        try:
-            badge_rs = " 🏆 <b>IMPULSO RS MÁX</b>" if sig["rs_en_maximos"] else ""
-            tv_ticker = sig["ticker"].replace("=F", "1!")
-            tv_url = f"https://tradingview.com{tv_ticker}"
-            msg = (
-                f"#{rank}/{total_candidatas} | Calidad: <b>{sig['score']}/100</b>{badge_rs}\n"
-                f"{sig['title']}\n"
-                f"Activo: <b>{sig['ticker']}</b> | Precio: <b>${sig['price']:.2f}</b>\n"
-                f"Crecimiento 3m: <b>{sig['ret_3m']:+.1f}%</b> | RS vs SPY: {sig['rs_diff']:+.1f}%\n"
-                f"ADR (20d): <b>{sig['adr_pct']:.2f}%</b> | ATR: ${sig['atr']:.2f} | RSI: {sig['rsi']:.1f}\n"
-                f"EMAs (8/21/39): {sig['e8']:.2f} / {sig['e21']:.2f} / {sig['e39']:.2f}\n"
-                f"--------------------\n"
-                f"🛑 Stop Loss: <b>${sig['stop']:.2f}</b>\n"
-                f"🎯 Objetivo 1 (2R): <b>${sig['tp1']:.2f}</b>\n"
-                f"🚀 Objetivo 2 (3R): <b>${sig['tp2']:.2f}</b>\n"
-                f"⚖️ Tamaño sugerido (riesgo ${RIESGO_USD_OPERACION:.0f}): <b>{sig['shares']} acc/ctr</b>\n"
-                f"📊 <a href=\"{tv_url}\">Abrir gráfico en TradingView</a>"
-            )
-            send_telegram(msg)
-            append_history(sig, rank)
-            state[sig["state_key"]] = datetime.now(timezone.utc).isoformat()
-            alertas_enviadas += 1
-            print(f"[ALERTA #{rank} ENVIADA] {sig['state_key']} (Score: {sig['score']}/100)")
-        except Exception as e:
-            print(f"Error enviando alerta {sig['state_key']}: {e}")
-
-    save_state(state)
-    print(f"Escaneo finalizado. Acciones con ADR >= {MIN_ADR_PCT}%: {activos_filtrados_adr}. Alertas enviadas: {alertas_enviadas}")
-
-
+universo_escaneo = list(dict.fromkeys(INDICES_Y_FUTUROS + ACCIONES_UNIVERSO))
+universo_descarga = list(dict.fromkeys(universo_escaneo + SECTORES_ETFS))
+print(f"Iniciando escáner sobre {len(universo_escaneo)} activos...")
+raw = yf.download(
+universo_descarga,
+period="1y",
+interval="1d",
+group_by="ticker",
+auto_adjust=True,
+progress=False,
+threads=False,
+)
+if raw is None or raw.empty:
+print("Error: No se pudieron descargar datos de mercado.")
+sys.exit(1)
+try:
+spy_df = raw["SPY"].dropna(subset=["Close"])
+spy_close = spy_df["Close"]
+spy_ret_3m = (float(spy_close.iloc[-1]) / float(spy_close.iloc[-63]) - 1.0) * 100.0
+spy_ema21 = float(spy_close.ewm(span=21, adjust=False).mean().iloc[-1])
+spy_bullish = float(spy_close.iloc[-1]) >= spy_ema21
+except Exception:
+spy_close = pd.Series(dtype=float)
+spy_ret_3m = 0.0
+spy_bullish = True
+sector_info = {}
+for etf in SECTORES_ETFS:
+try:
+s_df = raw[etf].dropna(subset=["Close"])
+s_close = s_df["Close"]
+s_ret_3m = (float(s_close.iloc[-1]) / float(s_close.iloc[-63]) - 1.0) * 100.0
+s_ema21 = float(s_close.ewm(span=21, adjust=False).mean().iloc[-1])
+sector_info[etf] = {
+"bullish": float(s_close.iloc[-1]) >= s_ema21,
+"rs_diff": s_ret_3m - spy_ret_3m,
+}
+except Exception:
+sector_info[etf] = {"bullish": True, "rs_diff": 0.0}
+print(f"Régimen de mercado SPY >= EMA21: {spy_bullish} (Retorno 3m SPY: {spy_ret_3m:+.1f}%)")
+state = load_state()
+candidatas = []
+activos_filtrados_adr = 0
+for ticker in universo_escaneo:
+try:
+if ticker not in raw.columns.get_level_values(0):
+continue
+df_t = raw[ticker].copy()
+is_index = ticker in INDICES_Y_FUTUROS
+if not is_index and len(df_t.dropna()) >= 25:
+if compute_adr_pct(df_t.dropna(), 20) >= MIN_ADR_PCT and float(df_t["Volume"].tail(20).mean()) >= MIN_VOLUMEN:
+activos_filtrados_adr += 1
+signals = evaluate_ticker(ticker, df_t, spy_close, spy_ret_3m, spy_bullish, is_index, sector_info)
+for sig in signals:
+state_key = f"{sig['ticker']}_{sig['strategy']}"
+if not can_alert(state, state_key):
+print(f"[OMITIDA POR COOLDOWN] {state_key}")
+continue
+sig["state_key"] = state_key
+candidatas.append(sig)
+except Exception as e:
+print(f"Error analizando {ticker}: {e}")
+candidatas.sort(key=lambda x: x["score"], reverse=True)
+alertas_enviadas = 0
+total_candidatas = len(candidatas)
+for rank, sig in enumerate(candidatas, start=1):
+try:
+badge_rs = " 🏆 RS MÁX 6M" if sig["rs_en_maximos"] else ""
+tv_ticker = sig["ticker"].replace("=F", "1!")
+tv_url = f"tradingview.com{tv_ticker}"
+msg = (
+f"#{rank}/{total_candidatas} | Calidad: {sig['score']}/100{badge_rs}\n"
+f"{sig['title']}\n"
+f"Activo: {sig['ticker']} ({sig['sector_etf']} {sig['sector_rs']:+.1f}%) | Precio: ${sig['price']:.2f}\n"
+f"Crecimiento 3m: {sig['ret_3m']:+.1f}% | RS vs SPY: {sig['rs_diff']:+.1f}%\n"
+f"ADR (20d): {sig['adr_pct']:.2f}% | ATR: ${sig['atr']:.2f} | RSI: {sig['rsi']:.1f}\n"
+f"EMAs (8/21/39): {sig['e8']:.2f} / {sig['e21']:.2f} / {sig['e39']:.2f}\n"
+f"--------------------\n"
+f"🛑 Stop Loss: ${sig['stop']:.2f}\n"
+f"🎯 Objetivo 1 (2R): ${sig['tp1']:.2f}\n"
+f"🚀 Objetivo 2 (3R): ${sig['tp2']:.2f}\n"
+f"⚖️ Tamaño sugerido (riesgo ${RIESGO_USD_OPERACION:.0f}): {sig['shares']} acc/ctr\n"
+f"📊 <a href="{tv_url}">Abrir gráfico en TradingView"
+)
+send_telegram(msg)
+append_history(sig, rank)
+state[sig["state_key"]] = datetime.now(timezone.utc).isoformat()
+alertas_enviadas += 1
+print(f"[ALERTA #{rank} ENVIADA] {sig['state_key']} (Score: {sig['score']}/100)")
+except Exception as e:
+print(f"Error enviando alerta {sig['state_key']}: {e}")
+save_state(state)
+print(f"Escaneo finalizado. Acciones con ADR >= {MIN_ADR_PCT}%: {activos_filtrados_adr}. Alertas enviadas: {alertas_enviadas}")
 if __name__ == "__main__":
     main()
