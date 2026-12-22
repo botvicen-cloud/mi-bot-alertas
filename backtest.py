@@ -203,7 +203,6 @@ def main() -> None:
     with pd.ExcelWriter("resultados_backtest.xlsx", engine="openpyxl") as writer:
         res.to_excel(writer, sheet_name="Operaciones", index=False)
         res.groupby(["estrategia", "rs_max"])["r_neto"].agg(["count", "mean", "sum"]).to_excel(writer, sheet_name="Resumen")
-
     def stats(sub: pd.DataFrame, nombre: str) -> str:
         if sub.empty:
             return f"<b>{nombre}</b>: 0 trades\n"
@@ -219,12 +218,16 @@ def main() -> None:
     reporte = (
         f"📊 <b>BACKTEST LÍDERES RS + SECTOR ({PERIODO_BACKTEST})</b>\n"
         f"Filtros: SPY>=EMA21 + Sector Fuerte + RS Máx 6M\n"
-f"--------------------\n"
-+ stats(res, "1. GLOBAL (Filtrado)")
-+ stats(res[res["estrategia"] == "PULLBACK"], "2. PULLBACK LÍDER RS (EMA 8/21)")
-+ stats(res[res["estrategia"] == "GIRO_SOPORTE"], "3. GIRO EN SOPORTE")
-)
-print(reporte.replace("", "").replace("", ""))
-send_telegram(reporte)
+        f"--------------------\n"
+        + stats(res, "1. GLOBAL (Filtrado)")
+        + stats(res[res["estrategia"] == "PULLBACK"], "2. PULLBACK LÍDER RS (EMA 8/21)")
+        + stats(res[res["estrategia"] == "GIRO_SOPORTE"], "3. GIRO EN SOPORTE")
+    )
+    print(reporte.replace("<b>", "").replace("</b>", ""))
+    send_telegram(reporte)
+
+
 if __name__ == "__main__":
     main()
+
+    
