@@ -5,13 +5,13 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-from universe import ACCIONES_UNIVERSO, INDICES_Y_FUTUROS
+from universe import ACCIONES_UNIVERSO, INDICES_Y_FUTUROS, SECTOR_MAP, SECTORES_ETFS
 
 PERIODO_BACKTEST = "3y"
 MIN_ADR_PCT = 3.2
 MIN_VOLUMEN = 1_000_000
 MIN_PRECIO = 10.0
-MIN_SCORE_PULLBACK = 75
+MIN_SCORE_PULLBACK = 70
 MIN_SCORE_GIRO = 55
 MAX_DIAS_HOLD = 25
 COOLDOWN_VELAS = 10
@@ -37,7 +37,7 @@ def send_telegram(message: str) -> None:
         print(f"Aviso: no se pudo enviar resumen a Telegram ({e})")
 
 
-def compute_indicators(df: pd.DataFrame, spy_close: pd.Series) -> pd.DataFrame:
+def compute_indicators(df: pd.DataFrame, spy_close: pd.Series, sector_close: pd.Series) -> pd.DataFrame:
     df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
     close = df["Close"]
     high = df["High"]
@@ -74,8 +74,15 @@ def compute_indicators(df: pd.DataFrame, spy_close: pd.Series) -> pd.DataFrame:
 
     rs_line = close / spy_close.reindex(df.index)
     rs_peak_10d = rs_line.rolling(10).max()
-    rs_max_90d = rs_line.rolling(90).max()
-    df["rs_from_high"] = ((rs_peak_10d / rs_max_90d) - 1.0) * 100.0
+    rs_max_126d = rs_line.rolling(126).max()
+    df["rs_en_maximos"] = (rs_peak_10d >= rs_max_126d * 0.995) & (rs_line >= rs_peak_10d * 0.97)
+    df["rs_from_high"] = ((rs_line / rs_max_126d) - 1.0) * 100.0
+
+    sec_ret_3m = (sector_close / sector_close.shift(63) - 1.0) * 100.0
+    sec_ema21 = sector_close.ewm(span=21, adjust=False).mean()
+    sec_ok = (sector_close >= sec_ema21) & ((sec_ret_3m - spy_ret_3m.reindex(sector_close.index)) > 0)
+    df["sector_fuerte"] = sec_ok.reindex(df.index).fillna(True)
+
     df["low_60"] = low.rolling(60).min()
     return df
 
@@ -101,10 +108,11 @@ def simulate_trade(df: pd.DataFrame, idx: int, entry: float, stop: float, tp1: f
 
 def main() -> None:
     universo = list(dict.fromkeys(INDICES_Y_FUTUROS + ACCIONES_UNIVERSO))
-    print(f"Descargando {PERIODO_BACKTEST} de datos para {len(universo)} activos...")
+    descarga = list(dict.fromkeys(universo + SECTORES_ETFS))
+    print(f"Descargando {PERIODO_BACKTEST} de datos para {len(descarga)} activos...")
 
     raw = yf.download(
-        universo, period=PERIODO_BACKTEST, interval="1d",
+        descarga, period=PERIODO_BACKTEST, interval="1d",
         group_by="ticker", auto_adjust=True, progress=False, threads=False
     )
     spy_close = raw["SPY"]["Close"].dropna()
@@ -113,7 +121,10 @@ def main() -> None:
     for ticker in universo:
         if ticker not in raw.columns.get_level_values(0):
             continue
-        df = compute_indicators(raw[ticker], spy_close)
+        sec_etf = SECTOR_MAP.get(ticker, "SPY")
+        sec_close = raw[sec_etf]["Close"].dropna() if sec_etf in raw.columns.get_level_values(0) else spy_close
+
+        df = compute_indicators(raw[ticker], spy_close, sec_close)
         if len(df) < 220:
             continue
 
@@ -130,36 +141,38 @@ def main() -> None:
                 if r["Close"] < MIN_PRECIO or r["avg_vol"] < MIN_VOLUMEN or r["adr_pct"] < MIN_ADR_PCT:
                     continue
 
-            rs_max = (r["rs_from_high"] >= -0.5) and (r["Close"] < r["High"])
+            rs_max = bool(r["rs_en_maximos"])
             c_range = max(r["High"] - r["Low"], 1e-6)
             close_pos = (r["Close"] - r["Low"]) / c_range
 
-            # ESTRATEGIA 1: PULLBACK EMA 8/21/39 (CON FILTRO SPY >= EMA21 Y SCORE >= 65)
+            # ESTRATEGIA 1: PULLBACK LÍDER EN RS MÁXIMOS + EMA 8/21 + SECTOR FUERTE
             regimen_ok = True if is_index else bool(r["spy_bullish"])
+            fuerza_ok = True if is_index else (r["rs_diff"] > 0 and rs_max and bool(r["sector_fuerte"]))
             if (
                 regimen_ok
                 and (r["ema8"] > r["ema21"] > r["ema39"]) and (r["Close"] > r["sma200"])
-                and (r["sma200"] >= r["sma200_prev"]) and (is_index or r["rs_diff"] > 0)
-                and (min(r["Low"], prev["Low"]) <= r["ema8"] * 1.005) and (r["Close"] >= r["ema39"] * 0.995)
+                and (r["sma200"] >= r["sma200_prev"]) and fuerza_ok
+                and (min(r["Low"], prev["Low"]) <= r["ema8"] * 1.005) and (r["Close"] >= r["ema21"] * 0.995)
                 and ((r["Close"] - r["ema21"]) / max(r["atr"], 1e-6) <= 2.2)
                 and (r["Volume"] < r["avg_vol"] * 1.15 or prev["Volume"] < r["avg_vol"] * 0.85)
                 and (close_pos >= 0.55) and (r["Close"] >= r["Open"] or r["Close"] > prev["Close"])
             ):
-                pts_crecimiento = min(max(r["ret_3m"], 0.0) * 0.7 + max(r["ret_1m"], 0.0) * 0.8, 35.0)
-                pts_rs_high = max(0.0, 30.0 + (r["rs_from_high"] * 4.0))
+                pts_crecimiento = min(max(r["ret_3m"], 0.0) * 0.6 + max(r["ret_1m"], 0.0) * 0.7, 30.0)
+                pts_rs_high = max(0.0, 35.0 + (r["rs_from_high"] * 5.0))
                 vol_ratio = min(r["Volume"], prev["Volume"]) / max(r["avg_vol"], 1.0)
                 pts_volumen = max(0.0, min((1.1 - vol_ratio) * 35.0, 20.0))
                 pts_adr = min(max(r["adr_pct"] - 2.5, 0.0) * 3.0, 15.0)
                 score = int(round(min(pts_crecimiento + pts_rs_high + pts_volumen + pts_adr, 100)))
 
                 if score >= MIN_SCORE_PULLBACK:
-                    stop = min(r["Low"], prev["Low"], r["ema39"]) - 0.3 * r["atr"]
+                    stop = min(r["Low"], prev["Low"], r["ema21"]) - 0.35 * r["atr"]
                     risk = max(r["Close"] - stop, 0.5 * r["atr"])
                     sim = simulate_trade(df, i, r["Close"], stop, r["Close"] + 2 * risk, r["Close"] + 3 * risk)
-                    trades.append({"ticker": ticker, "estrategia": "PULLBACK", "score": score, "rs_max": rs_max, **sim})
+                    trades.append({"ticker": ticker, "sector": sec_etf, "estrategia": "PULLBACK", "score": score, "rs_max": rs_max, **sim})
                     last_trade_idx = i
                     continue
-            # ESTRATEGIA 2: GIRO EN SOPORTE (CON SCORE >= 55)
+
+            # ESTRATEGIA 2: GIRO EN SOPORTE
             if (
                 (r["rsi_min3"] < 34.0)
                 and (min(r["Low"], prev["Low"]) <= r["low_60"] * 1.02 or abs(r["Close"] - r["sma200"]) <= 1.2 * r["atr"])
@@ -170,14 +183,14 @@ def main() -> None:
                 vol_exp = r["Volume"] / max(r["avg_vol"], 1.0)
                 pts_vol_giro = min(max(vol_exp - 0.8, 0.0) * 25.0, 30.0)
                 pts_tend_fondo = 20.0 if r["Close"] >= r["sma200"] * 0.98 else 5.0
-                pts_adr = min(max(r["adr_pct"] - 2.5, 0.0) * 3.0, 15.0)
+                pts_adr = min(max(adr_pct - 2.5, 0.0) * 3.0, 15.0)
                 score = int(round(min(pts_sobreventa + pts_vol_giro + pts_tend_fondo + pts_adr, 100)))
 
                 if score >= MIN_SCORE_GIRO:
                     stop = min(r["Low"], prev["Low"]) - 0.4 * r["atr"]
                     risk = max(r["Close"] - stop, 0.5 * r["atr"])
                     sim = simulate_trade(df, i, r["Close"], stop, r["Close"] + 2 * risk, r["Close"] + 3 * risk)
-                    trades.append({"ticker": ticker, "estrategia": "GIRO_SOPORTE", "score": score, "rs_max": rs_max, **sim})
+                    trades.append({"ticker": ticker, "sector": sec_etf, "estrategia": "GIRO_SOPORTE", "score": score, "rs_max": rs_max, **sim})
                     last_trade_idx = i
 
     res = pd.DataFrame(trades)
@@ -204,19 +217,14 @@ def main() -> None:
         )
 
     reporte = (
-        f"📊 <b>BACKTEST FILTRADO ({PERIODO_BACKTEST})</b>\n"
-        f"Filtros: SPY>=EMA21 + Score>={MIN_SCORE_PULLBACK}/{MIN_SCORE_GIRO}\n"
-        f"--------------------\n"
-        + stats(res, "1. GLOBAL (Filtrado)")
-        + stats(res[res["estrategia"] == "PULLBACK"], "2. PULLBACK EMA 8/21/39")
-        + stats(res[(res["estrategia"] == "PULLBACK") & (res["rs_max"])], "3. PULLBACK + 🏆 RS MÁXIMOS")
-        + stats(res[res["estrategia"] == "GIRO_SOPORTE"], "4. GIRO EN SOPORTE")
-    )
-    print(reporte.replace("<b>", "").replace("</b>", ""))
-    send_telegram(reporte)
-
-
+        f"📊 <b>BACKTEST LÍDERES RS + SECTOR ({PERIODO_BACKTEST})</b>\n"
+        f"Filtros: SPY>=EMA21 + Sector Fuerte + RS Máx 6M\n"
+f"--------------------\n"
++ stats(res, "1. GLOBAL (Filtrado)")
++ stats(res[res["estrategia"] == "PULLBACK"], "2. PULLBACK LÍDER RS (EMA 8/21)")
++ stats(res[res["estrategia"] == "GIRO_SOPORTE"], "3. GIRO EN SOPORTE")
+)
+print(reporte.replace("", "").replace("", ""))
+send_telegram(reporte)
 if __name__ == "__main__":
     main()
-
-   
