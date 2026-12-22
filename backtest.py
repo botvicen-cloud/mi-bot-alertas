@@ -183,7 +183,8 @@ def main() -> None:
                 vol_exp = r["Volume"] / max(r["avg_vol"], 1.0)
                 pts_vol_giro = min(max(vol_exp - 0.8, 0.0) * 25.0, 30.0)
                 pts_tend_fondo = 20.0 if r["Close"] >= r["sma200"] * 0.98 else 5.0
-                pts_adr = min(max(adr_pct - 2.5, 0.0) * 3.0, 15.0)
+                pts_adr = min(max(r["adr_pct"] - 2.5, 0.0) * 3.0, 15.0)
+
                 score = int(round(min(pts_sobreventa + pts_vol_giro + pts_tend_fondo + pts_adr, 100)))
 
                 if score >= MIN_SCORE_GIRO:
