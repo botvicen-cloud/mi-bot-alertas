@@ -260,8 +260,7 @@ def evaluate_ticker(
         pts_vol_giro = min(max(vol_exp - 0.8, 0.0) * 25.0, 30.0)
         pts_tend_fondo = 20.0 if price >= s200 * 0.98 else 5.0
         pts_adr = min(max(adr_pct - 2.5, 0.0) * 3.0, 15.0)
-        quality_score = int(round(min(pts_sobreventa + pts_vol_giro + pts_tend_fondo + pts_adr, 100)))
-
+        quality_score = int(round(min(pts_sobreventa + pts_vol_giro + pts_tend_fondo + pts_adr, 100)))   
         if quality_score >= MIN_SCORE_GIRO:
             stop_loss = min(curr_low, prev_low) - (0.4 * atr)
             risk = max(price - stop_loss, 0.5 * atr)
@@ -270,25 +269,27 @@ def evaluate_ticker(
                 "strategy": "GIRO_SOPORTE",
                 "title": "🔄 GIRO EN SOPORTE / SOBREVENTA",
                 "ticker": ticker,
-"sector_etf": sector_etf,
-"sector_rs": sec_data["rs_diff"],
-"score": quality_score,
-"rs_en_maximos": rs_en_maximos,
-"ret_3m": ret_3m,
-"price": price,
-"adr_pct": adr_pct,
-"atr": atr,
-"rsi": rsi,
-"rs_diff": rs_diff,
-"e8": e8,
-"e21": e21,
-"e39": e39,
-"stop": stop_loss,
-"tp1": price + (2.0 * risk),
-"tp2": price + (3.0 * risk),
-"shares": shares,
-})
-return signals
+                "sector_etf": sector_etf,
+                "sector_rs": sec_data["rs_diff"],
+                "score": quality_score,
+                "rs_en_maximos": rs_en_maximos,
+                "ret_3m": ret_3m,
+                "price": price,
+                "adr_pct": adr_pct,
+                "atr": atr,
+                "rsi": rsi,
+                "rs_diff": rs_diff,
+                "e8": e8,
+                "e21": e21,
+                "e39": e39,
+                "stop": stop_loss,
+                "tp1": price + (2.0 * risk),
+                "tp2": price + (3.0 * risk),
+                "shares": shares,
+            })
+    return signals
+
+        
 def main() -> None:
     universo_escaneo = list(dict.fromkeys(INDICES_Y_FUTUROS + ACCIONES_UNIVERSO))
     universo_descarga = list(dict.fromkeys(universo_escaneo + SECTORES_ETFS))
