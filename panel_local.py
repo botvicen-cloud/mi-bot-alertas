@@ -1,4 +1,5 @@
 import os
+import requests
 import webbrowser
 from datetime import datetime
 import numpy as np
@@ -272,6 +273,24 @@ def generar_html(candidatas: list[dict], spy_bullish: bool, spy_ret_3m: float, s
     )
 
 def main() -> None:
+        # Descargar últimos archivos actualizados desde GitHub a esta carpeta local
+    archivos_github = [
+        "historial_alertas.csv",
+        "auditoria_real.csv",
+        "auditoria_real.xlsx",
+        "resultados_backtest.csv",
+        "resultados_backtest.xlsx",
+    ]
+    base_raw = "https://raw." + "githubusercontent.com" + "/botvicen-cloud/mi-bot-alertas/main/"
+    for archivo in archivos_github:
+        try:
+            r = requests.get(base_raw + archivo, timeout=10)
+            if r.status_code == 200:
+                with open(archivo, "wb") as f:
+                    f.write(r.content)
+        except Exception:
+            pass
+
     universo_escaneo = list(dict.fromkeys(INDICES_Y_FUTUROS + ACCIONES_UNIVERSO))
     universo_descarga = list(dict.fromkeys(universo_escaneo + SECTORES_ETFS))
     print(f"Escaneando {len(universo_escaneo)} activos en tiempo real...")
